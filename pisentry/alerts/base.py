@@ -296,13 +296,23 @@ class AlertDispatcher:
 
     # -- introspection ----------------------------------------------------
     def flush(self, timeout: float = 5.0) -> bool:
-        """Block until the queue drains. For tests and shutdown, never the Pi."""
+        """Block until every queued alert has been delivered.
+
+        Checking ``empty() and not _busy`` would be racy: the worker pops an
+        event and only then sets ``_busy``, so in that window the queue looks
+        empty while an alert is still undelivered. ``unfinished_tasks`` is
+        decremented by ``task_done()`` *after* delivery, so it cannot reach zero
+        early. For tests and shutdown, never the Pi's hot path.
+        """
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            if self._queue.empty() and not self._busy:
-                return True
+        while True:
+            with self._queue.mutex:
+                if self._queue.unfinished_tasks == 0:
+                    return True
+            if time.monotonic() >= deadline:
+                with self._queue.mutex:
+                    return self._queue.unfinished_tasks == 0
             time.sleep(0.005)
-        return self._queue.empty() and not self._busy
 
     def status(self) -> dict[str, Any]:
         """Health snapshot for ``GET /api/status``. Must never raise."""

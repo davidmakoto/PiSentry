@@ -36,12 +36,12 @@ class AppContext:
 
     config: Config
     index: Index
-    camera: "CameraSource | None" = None
-    recorder: "SegmentRecorder | None" = None
-    retention: "RetentionManager | None" = None
-    broadcaster: "MJPEGBroadcaster | None" = None
-    events: "EventPipeline | None" = None
-    alerts: "AlertDispatcher | None" = None
+    camera: CameraSource | None = None
+    recorder: SegmentRecorder | None = None
+    retention: RetentionManager | None = None
+    broadcaster: MJPEGBroadcaster | None = None
+    events: EventPipeline | None = None
+    alerts: AlertDispatcher | None = None
     started_at: float | None = None
     #: Non-fatal startup problems, surfaced in the UI (e.g. "camera not found").
     degraded: list[str] = field(default_factory=list)
@@ -117,7 +117,7 @@ class AppContext:
             "index": self.index.stats(),
         }
 
-    def __enter__(self) -> "AppContext":
+    def __enter__(self) -> AppContext:
         self.start()
         return self
 

@@ -38,7 +38,7 @@ class AnalysisFrame:
     underlying buffer for the next frame.
     """
 
-    data: "np.ndarray"
+    data: np.ndarray
     timestamp: float
     width: int
     height: int
@@ -108,7 +108,7 @@ class CameraSource(abc.ABC):
     #: Short backend name reported in the UI and logs.
     name: str = "base"
 
-    def __init__(self, config: "CameraConfig") -> None:
+    def __init__(self, config: CameraConfig) -> None:
         self.config = config
         self._recording_sink: RecordingSink | None = None
         self._frame_sink: FrameSink | None = None
@@ -141,7 +141,7 @@ class CameraSource(abc.ABC):
     def capture_snapshot_jpeg(self) -> bytes:
         """Return a single JPEG of the current view (used for thumbnails)."""
 
-    def __enter__(self) -> "CameraSource":
+    def __enter__(self) -> CameraSource:
         self.start()
         return self
 
@@ -149,7 +149,7 @@ class CameraSource(abc.ABC):
         self.stop()
 
 
-def create_camera(config: "CameraConfig") -> CameraSource:
+def create_camera(config: CameraConfig) -> CameraSource:
     """Instantiate the backend named by ``config.backend``.
 
     Importing a backend is deferred so a development machine without

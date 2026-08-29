@@ -144,6 +144,9 @@ class EventPipeline:
             return
         self._stop.clear()
         self._last_activity = time.monotonic()
+        # stop() closes the detector; reload it so restarting the pipeline does
+        # not silently degrade to motion-only. A no-op on a first start.
+        self._detector.reopen()
         thread = threading.Thread(target=self._run, name="pisentry-events", daemon=True)
         self._thread = thread
         thread.start()

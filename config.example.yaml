@@ -24,7 +24,7 @@ camera:
   keyframe_interval_seconds: 2.0
   hflip: false
   vflip: false
-  rotation: 0                 # 0, 90, 180 or 270
+  rotation: 0                 # 0 or 180 only (the Pi ISP cannot transpose)
   # tuning_file: /usr/share/libcamera/ipa/rpi/vc4/imx219_noir.json
   timestamp_overlay: true
 

@@ -40,11 +40,24 @@ class CameraConfig(BaseModel):
     keyframe_interval_seconds: float = Field(default=2.0, gt=0)
     hflip: bool = False
     vflip: bool = False
-    rotation: Literal[0, 90, 180, 270] = 0
+    #: The Pi's ISP can flip but not transpose, so only 0 and 180 are possible.
+    rotation: Literal[0, 180] = 0
     #: Optional libcamera tuning file (e.g. for NoIR modules at night).
     tuning_file: Path | None = None
     #: Burn a timestamp into the recorded/preview image.
     timestamp_overlay: bool = True
+
+    @field_validator("rotation", mode="before")
+    @classmethod
+    def _check_rotation(cls, value: Any) -> Any:
+        """Reject 90/270 at load time with a reason, rather than at camera start."""
+        if value in (90, 270):
+            raise ValueError(
+                "rotation 90/270 is not supported: the Raspberry Pi's ISP can flip "
+                "an image but cannot transpose it. Use 0 or 180, and mount the "
+                "camera rotated if you need portrait framing."
+            )
+        return value
 
     @model_validator(mode="after")
     def _check_sizes(self) -> CameraConfig:

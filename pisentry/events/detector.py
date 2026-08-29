@@ -269,6 +269,21 @@ class HumanDetector:
             if self._unavailable_reason is None:
                 self._unavailable_reason = "closed"
 
+    def reopen(self) -> None:
+        """Reload after :meth:`close`, so a restarted pipeline detects again.
+
+        ``EventPipeline.stop()`` closes the detector; without this, starting the
+        same pipeline back up would silently degrade to motion-only and report
+        ``reason: closed`` forever. Only a detector we ourselves closed is
+        reloaded -- one disabled for a missing model or runtime stays disabled
+        rather than retrying a load that already failed.
+        """
+        with self._lock:
+            if self._interpreter is not None or self._unavailable_reason != "closed":
+                return
+            self._unavailable_reason = None
+            self._load()
+
     # -- inference --------------------------------------------------------
     def detect(self, frame: AnalysisFrame) -> list[Detection]:
         """Return confident person detections for ``frame``.

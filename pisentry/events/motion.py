@@ -173,11 +173,15 @@ class MotionDetector:
             return MotionResult(motion=self._in_event, changed_fraction=0.0)
 
         if self._background is None or self._background.shape != small.shape:
-            # First frame, or the camera was reconfigured mid-run.
+            # First frame, or the camera was reconfigured mid-run. Re-seeding
+            # clears any open event, so report the falling edge here -- otherwise
+            # the caller keeps an event open until its watchdog expires and the
+            # recorded ended_at is seconds late.
+            was_in_event = self._in_event
             self._begin(small)
             self._frames_seen = 1
             self._last_changed_fraction = 0.0
-            return MotionResult(motion=False, changed_fraction=0.0)
+            return MotionResult(motion=False, changed_fraction=0.0, ended=was_in_event)
 
         self._frames_seen += 1
         background = self._background

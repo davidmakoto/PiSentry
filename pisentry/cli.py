@@ -128,8 +128,10 @@ def cmd_check(args: argparse.Namespace) -> int:
 
     ok = True
     print(f"config       : OK ({args.config or 'defaults'})")
-    print(f"camera       : backend={config.camera.backend} "
-          f"main={config.camera.main_size} lores={config.camera.lores_size} fps={config.camera.fps}")
+    print(
+        f"camera       : backend={config.camera.backend} main={config.camera.main_size} "
+        f"lores={config.camera.lores_size} fps={config.camera.fps}"
+    )
 
     if shutil.which("ffmpeg") is None:
         print("ffmpeg       : MISSING  -> sudo apt install -y ffmpeg")

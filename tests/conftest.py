@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -37,7 +38,7 @@ def config(tmp_path: Path) -> Config:
 
 
 @pytest.fixture
-def index(config: Config) -> Index:
+def index(config: Config) -> Iterator[Index]:
     config.ensure_directories()
     ix = Index(config.database_path)
     yield ix
