@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+config.yaml
+data/
+recordings/
+*.db
+*.db-wal
+*.db-shm
+*.mp4
+*.h264
+.coverage
