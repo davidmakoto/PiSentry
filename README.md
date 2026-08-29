@@ -24,7 +24,7 @@ Runs on a Pi 4 or Pi 5 with an official CSI camera module, on your LAN.
 ## Quick start on a Pi
 
 ```bash
-git clone https://github.com/davidmakoto/cc6.git pisentry && cd pisentry
+git clone https://github.com/davidmakoto/pisentry.git pisentry && cd pisentry
 sudo ./deploy/install.sh
 ```
 
