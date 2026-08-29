@@ -1,0 +1,99 @@
+# PiSentry configuration.
+#
+# Copy to config.yaml (or /etc/pisentry/config.yaml) and edit. Every value below
+# is a default -- delete anything you don't want to change.
+#
+# Any setting can be overridden by an environment variable using the PISENTRY_
+# prefix and double underscores for nesting:
+#     PISENTRY_WEB__PORT=9000
+#     PISENTRY_ALERTS__TWILIO__AUTH_TOKEN=...
+# Put SECRETS in the environment, never in this file.
+
+camera:
+  # picamera2 = real CSI camera module. synthetic = generated frames, for
+  # developing on a laptop with no camera attached.
+  backend: picamera2
+  # Recorded resolution. 1080p is a good default for a Pi 4/5; drop to
+  # [1280, 720] if you are recording several days of footage.
+  main_size: [1920, 1080]
+  # Used for the browser preview and for motion/human detection. Small is good:
+  # it is what keeps CPU use low.
+  lores_size: [640, 360]
+  fps: 15
+  bitrate: 4000000            # ~1.8 GB/hour at 4 Mbit/s
+  keyframe_interval_seconds: 2.0
+  hflip: false
+  vflip: false
+  rotation: 0                 # 0, 90, 180 or 270
+  # tuning_file: /usr/share/libcamera/ipa/rpi/vc4/imx219_noir.json
+  timestamp_overlay: true
+
+recording:
+  enabled: true
+  directory: /var/lib/pisentry/recordings
+  thumbnail_directory: /var/lib/pisentry/thumbnails
+  # Segment length. Shorter = finer-grained deletion and faster seeking,
+  # more files. Rotation waits for the next keyframe so segments start playable.
+  segment_seconds: 300
+
+retention:
+  enabled: true
+  # Oldest footage is deleted first until every limit below is satisfied.
+  # Set max_bytes or max_age_days to null to disable that particular limit.
+  max_bytes: 64GB
+  max_age_days: 14
+  min_free_bytes: 2GB
+  check_interval_seconds: 300
+
+streaming:
+  mjpeg_fps: 10               # preview frame rate; lower it if the Pi runs hot
+  mjpeg_quality: 75
+  max_clients: 4              # simultaneous live viewers
+  client_queue_size: 2
+
+events:
+  motion:
+    enabled: true
+    pixel_threshold: 25       # per-pixel brightness delta counted as "changed"
+    min_area_fraction: 0.008  # raise if leaves/shadows trigger it
+    consecutive_frames: 2     # debounce
+    cooldown_seconds: 5.0     # quiet time before an event closes
+    analysis_fps: 5.0
+    # Ignore parts of the frame (a road, a neighbour's window). Fractions of the
+    # frame as [x, y, width, height], each 0.0-1.0.
+    exclude_zones: []
+
+  # Optional. Off by default -- see docs/DEPLOY.md for the model download.
+  human_detection:
+    enabled: false
+    # model_path: /var/lib/pisentry/models/ssd_mobilenet_v2_coco.tflite
+    # labels_path: /var/lib/pisentry/models/coco_labels.txt
+    confidence: 0.5
+    only_on_motion: true      # keep this true; running it on every frame is expensive
+    max_fps: 2.0
+    num_threads: 2
+
+# Optional. Off by default. Credentials belong in the environment:
+#     PISENTRY_ALERTS__TWILIO__ACCOUNT_SID=ACxxxx
+#     PISENTRY_ALERTS__TWILIO__AUTH_TOKEN=xxxx
+alerts:
+  twilio:
+    enabled: false
+    from_number: "+15550001111"
+    to_numbers: ["+15552223333"]
+    alert_on: [human]         # [motion] is very chatty; [human] needs human_detection
+    min_interval_seconds: 300
+    # active_hours: [22, 7]   # only alert overnight; omit for always
+
+web:
+  host: 0.0.0.0               # LAN-wide. There is NO authentication -- see below.
+  port: 8000
+  site_name: PiSentry
+  warn_on_public_bind: true
+
+database_path: /var/lib/pisentry/pisentry.db
+log_level: INFO
+camera_id: cam0
+
+# SECURITY: PiSentry has no login. Keep it on your LAN. For remote access use a
+# VPN such as Tailscale or WireGuard -- do not port-forward this to the internet.
