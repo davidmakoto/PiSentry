@@ -1,0 +1,74 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="card">
+  <header class="card-head">
+    <h2>Events</h2>
+    <span class="pill">{{ events|length }} shown</span>
+  </header>
+
+  <!-- Plain GET form: filtering works with JavaScript disabled. -->
+  <form class="filters" method="get" action="/events" id="event-filters">
+    <fieldset>
+      <legend class="visually-hidden">Type</legend>
+      <label class="check">
+        <input type="checkbox" name="types" value="motion"
+               {{ 'checked' if 'motion' in selected_types }}> motion
+      </label>
+      <label class="check">
+        <input type="checkbox" name="types" value="human"
+               {{ 'checked' if 'human' in selected_types }}> human
+      </label>
+    </fieldset>
+    <label class="field">
+      Day
+      <select name="day">
+        <option value="">any</option>
+        {% for name in days %}
+        <option value="{{ name }}" {{ 'selected' if name == day }}>{{ name }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label class="field">
+      Limit
+      <input type="number" name="limit" min="1" max="500" value="{{ limit }}">
+    </label>
+    <button class="button" type="submit">Filter</button>
+    <a class="link" href="/events">reset</a>
+  </form>
+
+  {% if events %}
+  <ul class="event-grid">
+    {% for event in events %}
+    <li class="event-card">
+      <a href="{% if event.segment_id %}/recordings?segment={{ event.segment_id }}&amp;t={{ event.offset or 0 }}{% else %}#{% endif %}"
+         class="{{ 'disabled' if not event.segment_id }}">
+        {% if event.thumbnail_url %}
+        <img loading="lazy" src="{{ event.thumbnail_url }}" alt="{{ event.type }} event">
+        {% else %}
+        <span class="thumb-placeholder" aria-hidden="true">no thumbnail</span>
+        {% endif %}
+        <span class="event-meta">
+          <span class="badge {{ event.type }}">{{ event.type }}</span>
+          <time datetime="{{ event.started_at }}">{{ event.started_at|datetime }}</time>
+          <span class="muted">
+            {% if event.score is not none %}score {{ '%.2f'|format(event.score) }}{% endif %}
+            {% if event.duration %} · {{ event.duration|duration }}{% endif %}
+          </span>
+          <span class="muted">
+            {% if event.segment_id %}clip #{{ event.segment_id }} at +{{ (event.offset or 0)|duration }}
+            {% else %}no clip{% endif %}
+          </span>
+        </span>
+      </a>
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="muted">No events match this filter.</p>
+  {% endif %}
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script src="/static/events.js" defer></script>
+{% endblock %}

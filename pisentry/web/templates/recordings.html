@@ -1,0 +1,121 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="layout-recordings">
+
+  <aside class="card days-card">
+    <header class="card-head"><h2>Days</h2></header>
+    {% if days %}
+    <ul class="day-list">
+      {% for entry in days %}
+      <li>
+        <a href="/recordings?day={{ entry.day }}" class="{{ 'active' if entry.day == day }}">
+          <span class="day-name">{{ entry.day|day }}</span>
+          <span class="day-meta">{{ entry.segments }} clips · {{ entry.bytes|bytes }}</span>
+        </a>
+      </li>
+      {% endfor %}
+    </ul>
+    {% else %}
+    <p class="muted">Nothing recorded yet.</p>
+    {% endif %}
+  </aside>
+
+  <section class="card player-card">
+    <header class="card-head">
+      <h2 id="player-title">
+        {% if selected %}{{ selected.started_at|datetime }}{% else %}No recording selected{% endif %}
+      </h2>
+      {% if selected %}
+      <span class="pill" id="player-meta">
+        {{ selected.duration|duration }} · {{ selected.size_bytes|bytes }}
+      </span>
+      {% endif %}
+    </header>
+
+    {% if selected %}
+    <video id="player" controls preload="metadata" playsinline
+           data-segment-id="{{ selected.id }}"
+           data-started-at="{{ selected.started_at }}"
+           data-duration="{{ selected.duration or 0 }}"
+           data-seek="{{ seek }}"
+           src="{{ selected.video_url }}"></video>
+
+    <!-- Event marks. Positioned server-side so they are visible without JS;
+         app JS turns each into a seek button. -->
+    <div class="timeline" id="timeline" role="group" aria-label="Event marks">
+      <div class="timeline-track"></div>
+      <div class="timeline-progress" id="timeline-progress"></div>
+      {% for mark in marks %}
+      <button type="button" class="mark {{ mark.type }}"
+              style="left: {{ mark.percent }}%"
+              data-offset="{{ mark.offset }}"
+              title="{{ mark.type }} at {{ mark.started_at|clock }}{% if mark.score %} (score {{ '%.2f'|format(mark.score) }}){% endif %}">
+        <span class="visually-hidden">{{ mark.type }} at {{ mark.started_at|clock }}</span>
+      </button>
+      {% endfor %}
+    </div>
+
+    <div class="timeline-legend">
+      <span class="badge motion">motion</span>
+      <span class="badge human">human</span>
+      <span class="muted">{{ marks|length }} event{{ '' if marks|length == 1 else 's' }} on this clip</span>
+    </div>
+
+    {% if marks %}
+    <ul class="mark-list" id="mark-list">
+      {% for mark in marks %}
+      <li>
+        <a href="/recordings?segment={{ selected.id }}&amp;t={{ mark.offset }}"
+           class="mark-link" data-offset="{{ mark.offset }}">
+          <span class="badge {{ mark.type }}">{{ mark.type }}</span>
+          <span class="mono">+{{ mark.offset|duration }}</span>
+          <span class="muted">{{ mark.started_at|clock }}</span>
+          {% if mark.score is not none %}<span class="muted">{{ '%.2f'|format(mark.score) }}</span>{% endif %}
+        </a>
+      </li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+
+    <p class="hint">
+      Direct file: <a href="{{ selected.video_url }}">{{ selected.video_url }}</a>
+    </p>
+    {% else %}
+    <p class="muted">Pick a day with footage, then choose a clip.</p>
+    {% endif %}
+  </section>
+
+  <section class="card clips-card">
+    <header class="card-head">
+      <h2>{{ day|day }}</h2>
+      <span class="pill">{{ segments|length }} clips</span>
+    </header>
+    {% if segments %}
+    <ul class="clip-list" id="clip-list">
+      {% for seg in segments %}
+      <li>
+        <a href="/recordings?segment={{ seg.id }}"
+           class="clip {{ 'active' if selected and seg.id == selected.id }}"
+           data-segment-id="{{ seg.id }}">
+          <span class="clip-time mono">{{ seg.started_at|clock }}</span>
+          <span class="clip-dur">{{ seg.duration|duration }}</span>
+          <span class="clip-size muted">{{ seg.size_bytes|bytes }}</span>
+          {% if seg.event_count %}
+          <span class="count-badge" title="{{ seg.event_count }} events">{{ seg.event_count }}</span>
+          {% endif %}
+          {% if not seg.complete %}<span class="pill live">recording</span>{% endif %}
+        </a>
+      </li>
+      {% endfor %}
+    </ul>
+    {% else %}
+    <p class="muted">No clips on this day.</p>
+    {% endif %}
+  </section>
+
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="/static/recordings.js" defer></script>
+{% endblock %}

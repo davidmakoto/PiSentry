@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>{{ title }} · {{ site_name }}</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><text y='26' font-size='26'>&#128247;</text></svg>">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/">
+      <span class="brand-dot" aria-hidden="true"></span>
+      <span class="brand-name">{{ site_name }}</span>
+      <span class="brand-cam">{{ camera_id }}</span>
+    </a>
+    <nav class="nav">
+      <a href="/" class="{{ 'active' if nav == 'dashboard' }}">Live</a>
+      <a href="/recordings" class="{{ 'active' if nav == 'recordings' }}">Recordings</a>
+      <a href="/events" class="{{ 'active' if nav == 'events' }}">Events</a>
+      <a href="/settings" class="{{ 'active' if nav == 'settings' }}">Settings</a>
+    </nav>
+  </header>
+
+  <main class="page">
+    {% block content %}{% endblock %}
+  </main>
+
+  <footer class="footer">
+    <span>{{ site_name }} · no authentication · keep this on a trusted network</span>
+  </footer>
+
+  <script src="/static/app.js" defer></script>
+  {% block scripts %}{% endblock %}
+</body>
+</html>

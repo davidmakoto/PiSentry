@@ -1,0 +1,60 @@
+{% extends "base.html" %}
+{% macro render(value) -%}
+  {%- if value is mapping -%}
+    <dl class="kv nested">
+      {%- for key, item in value.items() %}
+      <dt>{{ key }}</dt>
+      <dd>{{ render(item) }}</dd>
+      {%- endfor %}
+    </dl>
+  {%- elif value is sequence and value is not string -%}
+    {%- if value|length == 0 -%}<span class="muted">none</span>
+    {%- else -%}<span class="mono">{{ value|join(', ') }}</span>{%- endif -%}
+  {%- elif value is none -%}<span class="muted">not set</span>
+  {%- elif value is boolean -%}<span class="badge {{ 'on' if value else 'off' }}">{{ 'yes' if value else 'no' }}</span>
+  {%- else -%}<span class="mono">{{ value }}</span>
+  {%- endif -%}
+{%- endmacro %}
+{% block content %}
+<div class="layout-settings">
+  <section class="card">
+    <header class="card-head">
+      <h2>Effective configuration</h2>
+      <span class="pill">read-only</span>
+    </header>
+    <p class="hint">
+      Values come from <span class="mono">config.yaml</span> plus
+      <span class="mono">PISENTRY_*</span> environment overrides. Credentials are
+      never rendered here — change them in the environment and restart.
+    </p>
+    {% for section, value in config.items() %}
+    <details class="section" {{ 'open' if section in ('camera', 'recording', 'web') }}>
+      <summary>{{ section }}</summary>
+      {{ render(value) }}
+    </details>
+    {% endfor %}
+  </section>
+
+  <section class="card">
+    <header class="card-head">
+      <h2>Runtime status</h2>
+      <span class="pill {{ 'ok' if status.running else 'bad' }}">
+        {{ 'running' if status.running else 'stopped' }}
+      </span>
+    </header>
+    {% if status.degraded %}
+    <ul class="warnings">
+      {% for item in status.degraded %}<li>{{ item }}</li>{% endfor %}
+    </ul>
+    {% endif %}
+    {% for section, value in status.items() %}
+    {% if value is not none %}
+    <details class="section">
+      <summary>{{ section }}</summary>
+      {{ render(value) }}
+    </details>
+    {% endif %}
+    {% endfor %}
+  </section>
+</div>
+{% endblock %}

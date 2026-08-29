@@ -1,0 +1,129 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="layout-live">
+
+  <section class="card live-card">
+    <header class="card-head">
+      <h2>Live view</h2>
+      <span class="pill" id="viewer-pill" title="Connected preview clients">
+        {{ status.viewers }} viewing
+      </span>
+    </header>
+    <div class="live-frame" id="live-frame">
+      <img id="live-image" alt="Live camera preview" src="/stream.mjpg">
+      <div class="live-overlay" id="live-overlay" hidden>
+        <div class="live-overlay-inner">
+          <span class="spinner" aria-hidden="true"></span>
+          <p id="live-overlay-text">Preview disconnected — retrying…</p>
+        </div>
+      </div>
+    </div>
+    <p class="hint">
+      Still image: <a href="/snapshot.jpg">/snapshot.jpg</a> ·
+      Raw stream: <a href="/stream.mjpg">/stream.mjpg</a>
+    </p>
+  </section>
+
+  <section class="card status-card">
+    <header class="card-head">
+      <h2>Status</h2>
+      <span class="pill {{ 'ok' if status.running else 'bad' }}" id="running-pill">
+        {{ 'running' if status.running else 'stopped' }}
+      </span>
+    </header>
+
+    {% if status.degraded %}
+    <ul class="warnings" id="degraded-list">
+      {% for item in status.degraded %}<li>{{ item }}</li>{% endfor %}
+    </ul>
+    {% else %}
+    <ul class="warnings" id="degraded-list" hidden></ul>
+    {% endif %}
+
+    <dl class="kv">
+      <dt>Camera</dt>
+      <dd id="s-camera">
+        {% if status.camera %}
+          {{ status.camera.backend }} ·
+          {{ 'capturing' if status.camera.running else 'idle' }} ·
+          {{ '%.1f'|format(status.camera.fps or 0) }} fps
+        {% else %}not attached{% endif %}
+      </dd>
+
+      <dt>Resolution</dt>
+      <dd id="s-size">
+        {% if status.camera %}{{ status.camera.main_size[0] }}×{{ status.camera.main_size[1] }}
+        {% else %}-{% endif %}
+      </dd>
+
+      <dt>Recording</dt>
+      <dd id="s-recorder">
+        {% if status.recorder %}
+          segment #{{ status.recorder.get('current_segment_id', '-') }}
+        {% else %}disabled{% endif %}
+      </dd>
+
+      <dt>Viewers</dt>
+      <dd id="s-viewers">{{ status.viewers }}</dd>
+
+      <dt>Footage</dt>
+      <dd id="s-footage">
+        {{ status.index.segments }} segments · {{ status.index.bytes|bytes }}
+      </dd>
+
+      <dt>Events</dt>
+      <dd id="s-events">{{ status.index.events }} recorded</dd>
+
+      <dt>Disk</dt>
+      <dd id="s-disk">
+        {% if status.disk %}
+          {{ status.disk.free|bytes }} free of {{ status.disk.total|bytes }}
+        {% else %}unknown{% endif %}
+      </dd>
+
+      <dt>Started</dt>
+      <dd id="s-started">{{ status.started_at|datetime }}</dd>
+    </dl>
+
+    {% if status.disk %}
+    {% set used_pct = (status.disk.used / status.disk.total * 100)|round(1) %}
+    <div class="meter" title="{{ used_pct }}% of the volume used">
+      <div class="meter-fill" id="disk-fill" style="width: {{ used_pct }}%"></div>
+    </div>
+    {% endif %}
+  </section>
+
+  <section class="card events-card">
+    <header class="card-head">
+      <h2>Recent events</h2>
+      <a class="link" href="/events">all events →</a>
+    </header>
+    {% if recent %}
+    <ul class="event-strip">
+      {% for event in recent %}
+      <li class="event-chip">
+        <a href="{% if event.segment_id %}/recordings?segment={{ event.segment_id }}&amp;t={{ event.offset or 0 }}{% else %}/events{% endif %}">
+          {% if event.thumbnail_url %}
+          <img loading="lazy" src="{{ event.thumbnail_url }}" alt="{{ event.type }} event thumbnail">
+          {% else %}
+          <span class="thumb-placeholder" aria-hidden="true">no thumb</span>
+          {% endif %}
+          <span class="chip-meta">
+            <span class="badge {{ event.type }}">{{ event.type }}</span>
+            <time datetime="{{ event.started_at }}">{{ event.started_at|clock }}</time>
+          </span>
+        </a>
+      </li>
+      {% endfor %}
+    </ul>
+    {% else %}
+    <p class="muted">No events recorded yet.</p>
+    {% endif %}
+  </section>
+
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="/static/dashboard.js" defer></script>
+{% endblock %}
