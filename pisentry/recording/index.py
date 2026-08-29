@@ -90,7 +90,7 @@ class Segment:
     deleted_at: float | None = None
 
     @classmethod
-    def from_row(cls, row: sqlite3.Row) -> "Segment":
+    def from_row(cls, row: sqlite3.Row) -> Segment:
         return cls(
             id=row["id"],
             camera_id=row["camera_id"],
@@ -122,7 +122,7 @@ class Event:
     meta: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
-    def from_row(cls, row: sqlite3.Row) -> "Event":
+    def from_row(cls, row: sqlite3.Row) -> Event:
         return cls(
             id=row["id"],
             camera_id=row["camera_id"],
