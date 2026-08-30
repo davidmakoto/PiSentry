@@ -37,6 +37,32 @@ Accuracy caveat: the analysis stream is the camera's *luma* plane, so the model
 sees a greyscale image replicated across three channels. COCO SSD copes, but
 expect a lower score than the same scene in colour -- hence a person threshold
 that is worth tuning down (0.4-0.5) rather than up.
+
+Two model shapes, one detector
+------------------------------
+The class above is what a Pi 4 should run. It is not what a Pi Zero W can run:
+an ARMv6 core has no NEON, so XNNPACK does not apply and a 300x300 SSD takes
+seconds per frame. The alternative on those boards is a **classifier** -- the
+96x96 person/no-person model from the TensorFlow Lite Micro examples, a quarter
+of a megabyte, which answers "is there a person in this picture?" instead of
+"where are the people?".
+
+That is exactly the question a stills camera asks, so both shapes are supported
+and told apart by their output tensors: a TFLite detection post-processor emits
+three or four (boxes, classes, scores, count), a classifier emits one. A
+classifier's ``Detection`` covers the whole frame, because a whole-frame verdict
+is all it gave. Its input is usually single-channel, which suits us: the
+analysis plane is luma already, so nothing is replicated and nothing is
+converted.
+
+    events:
+      human_detection:
+        enabled: true
+        model_path: /var/lib/pisentry/models/person_detect.tflite
+        confidence: 0.6          # a 2-class softmax, so tune this on your scene
+        max_fps: 0.5
+
+``docs/ZERO.md`` has the download and the timings measured on the board.
 """
 
 from __future__ import annotations
@@ -61,6 +87,10 @@ log = logging.getLogger(__name__)
 #: Class index used when no labels file is available. Every COCO SSD TFLite
 #: export in circulation puts "person" first in its label map.
 DEFAULT_PERSON_CLASS_ID = 0
+
+#: The same, for a two-class classifier. The TFLM person model -- and every
+#: retraining of it -- orders its outputs ``[no person, person]``.
+DEFAULT_PERSON_CLASSIFIER_ID = 1
 
 #: Consecutive ``invoke()`` failures before the detector switches itself off.
 #: A model that fails once will almost certainly fail again, and burning Pi CPU
@@ -125,10 +155,14 @@ class HumanDetector:
         self._person_ids: set[int] = {DEFAULT_PERSON_CLASS_ID}
         self._input_index = 0
         self._input_size = (0, 0)  # (width, height)
+        self._input_channels = 3
         self._input_dtype: Any = np.uint8
         self._input_quant: tuple[float, int] = (0.0, 0)
         self._output_roles: dict[str, int] = {}
         self._output_details: list[dict[str, Any]] = []
+        #: ``detector`` (SSD: boxes/classes/scores) or ``classifier`` (one
+        #: whole-frame verdict). Read off the model in :meth:`_configure`.
+        self._layout = "detector"
         self._min_interval = 1.0 / max(0.1, float(getattr(config, "max_fps", 1.0) or 1.0))
         self._last_invoke = 0.0
         self._invocations = 0
@@ -157,6 +191,7 @@ class HumanDetector:
             "reason": self._unavailable_reason,
             "model_path": str(self.config.model_path) if self.config.model_path else None,
             "input_size": list(self._input_size),
+            "layout": self._layout,
             "invocations": self._invocations,
             "throttled": self._throttled,
             "errors": self._errors,
@@ -203,10 +238,12 @@ class HumanDetector:
         self._available = True
         self._unavailable_reason = None
         log.info(
-            "human detection ready: %s (%dx%d, %s input, person class %s)",
+            "human detection ready: %s %s (%dx%dx%d, %s input, person class %s)",
             model_path.name,
+            self._layout,
             self._input_size[0],
             self._input_size[1],
+            self._input_channels,
             np.dtype(self._input_dtype).name,
             sorted(self._person_ids),
         )
@@ -214,20 +251,31 @@ class HumanDetector:
     def _configure(self, inputs: list[dict[str, Any]], outputs: list[dict[str, Any]]) -> None:
         """Read geometry and tensor roles off the model instead of hardcoding.
 
-        Exports differ: the input may be uint8, int8 or float32, and the four
-        post-process outputs come out in at least two different orders. Both are
-        discoverable from the tensor details, so we discover them.
+        Exports differ: the input may be uint8, int8 or float32 and have one or
+        three channels, and the four post-process outputs come out in at least
+        two different orders. All of it is discoverable from the tensor details,
+        so we discover it -- including which of the two supported model shapes
+        this is, which a single output tensor settles (see the module
+        docstring).
         """
         detail = inputs[0]
         shape = [int(v) for v in detail["shape"]]
         if len(shape) != 4:
-            raise ValueError(f"unexpected input shape {shape}, want [1, h, w, 3]")
+            raise ValueError(f"unexpected input shape {shape}, want [1, h, w, channels]")
         self._input_index = int(detail["index"])
         self._input_size = (shape[2], shape[1])
+        self._input_channels = shape[3]
+        if self._input_channels not in (1, 3):
+            raise ValueError(f"unsupported input channel count {self._input_channels}, want 1 or 3")
         self._input_dtype = detail["dtype"]
         self._input_quant = _quantization(detail)
         self._output_details = list(outputs)
-        self._output_roles = _classify_outputs(outputs)
+        if len(outputs) == 1:
+            self._layout = "classifier"
+            self._output_roles = {"logits": 0}
+        else:
+            self._layout = "detector"
+            self._output_roles = _classify_outputs(outputs)
 
     def _load_labels(self) -> dict[int, str]:
         """Parse ``labelmap.txt``. Accepts both plain and ``"0  person"`` forms."""
@@ -255,11 +303,21 @@ class HumanDetector:
                 labels[position] = text
         return labels
 
-    @staticmethod
-    def _resolve_person_ids(labels: dict[int, str]) -> set[int]:
-        """Find the "person" class id, tolerating label maps with a background row."""
+    def _resolve_person_ids(self, labels: dict[int, str]) -> set[int]:
+        """Find the "person" class id, tolerating label maps with a background row.
+
+        Config wins over the labels file, which wins over the convention for
+        this model shape -- index 0 for COCO SSD, 1 for a two-class classifier.
+        """
+        override = self.config.person_class_id
+        if override is not None:
+            return {int(override)}
         found = {index for index, name in labels.items() if name.strip().lower() == "person"}
-        return found or {DEFAULT_PERSON_CLASS_ID}
+        if found:
+            return found
+        if self._layout == "classifier":
+            return {DEFAULT_PERSON_CLASSIFIER_ID}
+        return {DEFAULT_PERSON_CLASS_ID}
 
     def close(self) -> None:
         """Release the interpreter. Idempotent; safe from any thread."""
@@ -336,6 +394,8 @@ class HumanDetector:
                               self._output_details[position])
             for role, position in self._output_roles.items()
         }
+        if self._layout == "classifier":
+            return self._read_classifier(values, width, height)
         boxes = values.get("boxes")
         scores = values.get("scores")
         classes = values.get("classes")
@@ -368,9 +428,42 @@ class HumanDetector:
         results.sort(key=lambda d: d.score, reverse=True)
         return results
 
+    def _read_classifier(
+        self, values: dict[str, np.ndarray], width: int, height: int
+    ) -> list[Detection]:
+        """Turn a whole-frame verdict into at most one :class:`Detection`.
+
+        The box is the whole frame, which is the honest answer: a classifier
+        was never asked where the person was. Downstream that costs nothing --
+        the pipeline uses the box only to draw a rectangle on a saved still,
+        and a rectangle around everything reads correctly.
+        """
+        logits = np.asarray(values.get("logits")).reshape(-1)
+        if logits.size == 0:  # pragma: no cover - defensive
+            raise ValueError("classifier produced an empty output tensor")
+        scores = _as_probabilities(logits)
+        index = next((i for i in sorted(self._person_ids) if i < scores.size), None)
+        if index is None:
+            raise ValueError(
+                f"person class {sorted(self._person_ids)} is outside a {scores.size}-class model"
+            )
+        score = float(scores[index])
+        if score < float(self.config.confidence):
+            return []
+        label = self._labels.get(index, "person")
+        return [Detection(label=label, score=score, box=(0, 0, int(width), int(height)))]
+
     def _to_input_tensor(self, padded: np.ndarray) -> np.ndarray:
-        """Grey letterboxed image -> the batch tensor the model actually wants."""
-        rgb = np.repeat(padded[:, :, np.newaxis], 3, axis=2)
+        """Grey letterboxed image -> the batch tensor the model actually wants.
+
+        A single-channel model gets the luma plane as it is: the analysis stream
+        is already greyscale, so there is nothing to convert and nothing to
+        replicate. Only a three-channel model pays for the repeat.
+        """
+        if self._input_channels == 1:
+            rgb = padded[:, :, np.newaxis]
+        else:
+            rgb = np.repeat(padded[:, :, np.newaxis], 3, axis=2)
         dtype = np.dtype(self._input_dtype)
         if dtype == np.uint8:
             return rgb[np.newaxis, ...].astype(np.uint8, copy=False)
@@ -409,6 +502,25 @@ def _dequantize(array: np.ndarray, detail: dict[str, Any]) -> np.ndarray:
     if not scale:
         return array.astype(np.float32)
     return (array.astype(np.float32) - zero_point) * scale
+
+
+def _as_probabilities(logits: np.ndarray) -> np.ndarray:
+    """Normalise a classifier's output vector to something comparable to a threshold.
+
+    Quantised exports dequantise straight into ``[0, 1]`` and already sum to
+    one; float exports of the same architecture often end at the last dense
+    layer and emit raw logits instead. Softmaxing an already-normalised vector
+    would flatten it and quietly move everyone's threshold, so the softmax is
+    applied only when the vector cannot be a probability distribution.
+    """
+    values = np.asarray(logits, dtype=np.float32)
+    total = float(values.sum())
+    if values.min() >= 0.0 and values.max() <= 1.0 and abs(total - 1.0) < 0.05:
+        return values
+    shifted = values - float(values.max())  # for numerical stability
+    exponentials = np.exp(shifted)
+    denominator = float(exponentials.sum()) or 1.0
+    return exponentials / denominator
 
 
 def _classify_outputs(outputs: list[dict[str, Any]]) -> dict[str, int]:

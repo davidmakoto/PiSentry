@@ -1,0 +1,165 @@
+# PiSentry configuration for a Raspberry Pi Zero W (and Zero 2 W).
+#
+# This is the stills variant: the camera grabs one image every couple of
+# seconds, looks for a person in it, and keeps only the pictures that had one.
+# Nothing is ever encoded to video, so there is no ffmpeg, no H.264 and no
+# continuous write to the SD card. See docs/ZERO.md for the reasoning, the
+# model download and what to expect from the board.
+#
+# Copy to /etc/pisentry/config.yaml (deploy/install.sh does it for you on a
+# Zero) and edit. Every value below is a default unless a comment says
+# otherwise -- delete anything you do not want to change.
+#
+# Any setting can be overridden by an environment variable using the PISENTRY_
+# prefix and double underscores for nesting:
+#     PISENTRY_STILLS__KEEP=motion
+# Put SECRETS in the environment, never in this file.
+
+# The one setting that makes this a stills camera. It also switches the camera
+# backend to its image-only counterpart, disables recording, and raises the
+# analysis rate to match the capture cadence -- `pisentry config` prints the
+# result, so nothing it does is hidden.
+mode: stills
+
+camera:
+  backend: picamera2          # becomes picamera2-still in this mode
+  # The resolution of the SAVED IMAGE. 720p is a good balance on a Zero: big
+  # enough to recognise a face at a doorstep, ~120 KB a picture, and the ISP
+  # produces it without breaking a sweat. 1080p is possible but the JPEG
+  # encode is noticeably slower on an ARMv6 core.
+  main_size: [1280, 720]
+  # What the detectors see. Keep it small -- this is the number that decides
+  # whether the board keeps up.
+  lores_size: [320, 240]
+  # Sensor frame rate, NOT the capture rate. The sensor is pinned this low so
+  # the ISP is not producing 30 frames a second for a loop that reads one every
+  # two. stills.interval_seconds below is how often a frame is actually taken.
+  fps: 2
+  hflip: false
+  vflip: false
+  rotation: 0                 # 0 or 180 only (the Pi ISP cannot transpose)
+  # Burned into every saved image, drawn with a pure-numpy glyph blitter so a
+  # Raspberry Pi OS Lite install needs no OpenCV.
+  timestamp_overlay: true
+
+stills:
+  directory: /var/lib/pisentry/stills
+  # The duty cycle of the whole camera: everything downstream -- detection,
+  # saving, alerting -- happens at most once per grab. 2s is responsive enough
+  # for a doorstep. Raise it to 5-10s for a shed or a driveway and the board
+  # will barely notice it is running.
+  interval_seconds: 2.0
+  jpeg_quality: 75
+  # WHAT GETS KEPT. This is the setting that makes a 512 MB board with an SD
+  # card a viable camera:
+  #   human   only frames a detector vouched for. An empty driveway costs
+  #           nothing at all.
+  #   motion  every frame of a motion event. Fine on a quiet scene, ruinous on
+  #           a windy hedge.
+  #   all     every grab -- a timelapse. For testing framing, not for running.
+  # `human` needs events.human_detection below to be enabled and working;
+  # `pisentry check` fails if it is not.
+  keep: human
+  # Pictures saved per event before the burst stops. One picture of a person is
+  # evidence; four is a sequence you can read.
+  max_per_event: 4
+  # Floor on the gap between two saved images, whatever asked for them.
+  min_interval_seconds: 2.0
+  # Save one image an hour regardless of what was detected, as proof the camera
+  # still sees what you think it sees. A `keep: human` camera can otherwise go
+  # days without writing anything, which looks exactly like a broken one.
+  # Comment out to disable.
+  heartbeat_seconds: 3600
+
+recording:
+  # Forced off by mode: stills and listed here only so it is not a surprise.
+  enabled: false
+  # Still used for the SQLite index's neighbours; no video is ever written.
+  directory: /var/lib/pisentry/recordings
+  thumbnail_directory: /var/lib/pisentry/thumbnails
+
+retention:
+  enabled: true
+  # A 720p JPEG is roughly 100-150 KB, so 4 GB is tens of thousands of
+  # pictures -- far more history than a Zero's card should be asked to hold.
+  max_bytes: 4GB
+  max_age_days: 30
+  min_free_bytes: 512MB
+  # The limit that actually bites first for images: a directory with tens of
+  # thousands of entries is slow to list on an SD card long before it is large.
+  max_stills: 5000
+  check_interval_seconds: 900
+
+streaming:
+  # The live view can only ever be as fresh as the capture cadence, so asking
+  # for more than one frame a second just burns the single core.
+  mjpeg_fps: 1
+  mjpeg_quality: 60
+  max_clients: 1
+  client_queue_size: 2
+
+events:
+  motion:
+    enabled: true
+    pixel_threshold: 25
+    # Higher than the video-mode default: at one frame every two seconds there
+    # is no debouncing to lean on, so the frame itself has to be convincing.
+    min_area_fraction: 0.02
+    # One frame is the trigger. Requiring two would mean four seconds of
+    # sustained motion before anything is looked at, by which time whoever it
+    # was has walked past.
+    consecutive_frames: 1
+    # Comfortably above the 0.5 grabs/second the capture loop produces, so a
+    # grab that arrives a moment early is not discarded.
+    analysis_fps: 1.0
+    cooldown_seconds: 10.0
+    # Ignore parts of the frame (a road, a neighbour's window). Fractions of
+    # the frame as [x, y, width, height], each 0.0-1.0.
+    exclude_zones: []
+
+  human_detection:
+    # Required by `keep: human`. See docs/ZERO.md for the download -- it is a
+    # 250 KB model, not the 4 MB COCO SSD the Pi 4 profile uses: an ARMv6 core
+    # has no NEON, and the big model takes seconds per frame there.
+    enabled: true
+    model_path: /var/lib/pisentry/models/person_detect.tflite
+    # A two-class softmax on a greyscale 96x96 crop. Tune it on your own scene
+    # -- 0.6 is a reasonable start, lower it if people are being missed.
+    confidence: 0.6
+    # Only look when something moved. On a single-core board this is the
+    # difference between an idle camera and a hot one.
+    only_on_motion: true
+    # A cap on model runs per second, and it must sit ABOVE the 0.5 grabs/s
+    # this profile produces, not exactly on it: at 0.5 the limit and the
+    # arrival rate coincide and ordinary jitter throttles roughly every other
+    # frame. Set it deliberately low (0.25 for every other grab, 0.1 for every
+    # fourth) only if the board cannot keep up.
+    max_fps: 1.0
+    # ONE thread. The Zero W has one core; asking for more adds contention and
+    # no throughput. Set this to 4 on a Zero 2 W.
+    num_threads: 1
+
+# Optional. Off by default. Credentials belong in the environment:
+#     PISENTRY_ALERTS__TWILIO__ACCOUNT_SID=ACxxxx
+#     PISENTRY_ALERTS__TWILIO__AUTH_TOKEN=xxxx
+alerts:
+  twilio:
+    enabled: false
+    from_number: "+15550001111"
+    to_numbers: ["+15552223333"]
+    alert_on: [human]
+    min_interval_seconds: 600
+    # active_hours: [22, 7]   # only alert overnight; omit for always
+
+web:
+  host: 0.0.0.0               # LAN-wide. There is NO authentication -- see below.
+  port: 8000
+  site_name: PiSentry
+  warn_on_public_bind: true
+
+database_path: /var/lib/pisentry/pisentry.db
+log_level: INFO
+camera_id: zero0
+
+# SECURITY: PiSentry has no login. Keep it on your LAN. For remote access use a
+# VPN such as Tailscale or WireGuard -- do not port-forward this to the internet.

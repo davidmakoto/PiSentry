@@ -1,8 +1,11 @@
-"""SQLite index of recorded segments, detected events and sent alerts.
+"""SQLite index of recorded segments, saved stills, detected events and alerts.
 
-The index is the single source of truth the web UI queries. Video files live on
+The index is the single source of truth the web UI queries. Media files live on
 disk; this database records where they are and what happened while they were
-being written.
+being written. In video mode that media is the ``segments`` table; in stills
+mode (``mode: stills``) it is ``stills`` instead, and the two never both fill
+up in one install -- but they share the ``events`` table, so an event means the
+same thing and reads the same way whichever mode wrote it.
 
 Concurrency: the app writes from a couple of background threads and reads from
 the web server's thread pool. SQLite in WAL mode handles that provided writes
@@ -23,7 +26,11 @@ from typing import Any, Literal
 
 EventType = Literal["motion", "human"]
 
-SCHEMA_VERSION = 1
+#: Bumped to 2 by the ``stills`` table. Migrations here are additive only --
+#: every statement below is ``IF NOT EXISTS`` and the whole script is replayed
+#: on open -- so an index written by an older build gains the new table simply
+#: by being opened, and a database written by a newer build stays readable.
+SCHEMA_VERSION = 2
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_info (
@@ -60,6 +67,30 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS idx_events_started ON events(started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_events_type    ON events(type, started_at DESC);
+
+-- Saved JPEG stills. The stills-mode counterpart of `segments`: one row per
+-- file on disk. Unlike a segment a still is never "open", so there is no
+-- complete flag and no tombstone -- the janitor deletes the file and the row
+-- in one pass, file first.
+CREATE TABLE IF NOT EXISTS stills (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    camera_id   TEXT    NOT NULL,
+    path        TEXT    NOT NULL UNIQUE,
+    captured_at REAL    NOT NULL,
+    type        TEXT    NOT NULL DEFAULT 'motion',
+    score       REAL,
+    label       TEXT,
+    width       INTEGER,
+    height      INTEGER,
+    size_bytes  INTEGER NOT NULL DEFAULT 0,
+    event_id    INTEGER REFERENCES events(id) ON DELETE SET NULL,
+    -- Detection box as JSON [x, y, w, h] in fractions of the frame, so the UI
+    -- can draw it over the image at whatever size the browser rendered it.
+    box         TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_stills_captured ON stills(captured_at DESC);
+CREATE INDEX IF NOT EXISTS idx_stills_type     ON stills(type, captured_at DESC);
+CREATE INDEX IF NOT EXISTS idx_stills_event    ON stills(event_id);
 
 CREATE TABLE IF NOT EXISTS alerts (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -137,6 +168,51 @@ class Event:
         )
 
 
+@dataclass(slots=True)
+class Still:
+    """One saved JPEG image, in stills mode."""
+
+    id: int
+    camera_id: str
+    path: Path
+    captured_at: float
+    type: str = "motion"
+    score: float | None = None
+    label: str | None = None
+    width: int | None = None
+    height: int | None = None
+    size_bytes: int = 0
+    event_id: int | None = None
+    #: ``(x, y, w, h)`` as fractions of the frame, or ``None``.
+    box: tuple[float, float, float, float] | None = None
+
+    @classmethod
+    def from_row(cls, row: sqlite3.Row) -> Still:
+        raw = row["box"]
+        box: tuple[float, float, float, float] | None = None
+        if raw:
+            try:
+                values = [float(v) for v in json.loads(raw)]
+            except (ValueError, TypeError):  # pragma: no cover - defensive
+                values = []
+            if len(values) == 4:
+                box = (values[0], values[1], values[2], values[3])
+        return cls(
+            id=row["id"],
+            camera_id=row["camera_id"],
+            path=Path(row["path"]),
+            captured_at=row["captured_at"],
+            type=row["type"],
+            score=row["score"],
+            label=row["label"],
+            width=row["width"],
+            height=row["height"],
+            size_bytes=row["size_bytes"],
+            event_id=row["event_id"],
+            box=box,
+        )
+
+
 class Index:
     """Thread-safe accessor for the SQLite index."""
 
@@ -151,6 +227,10 @@ class Index:
             row = conn.execute("SELECT version FROM schema_info").fetchone()
             if row is None:
                 conn.execute("INSERT INTO schema_info (version) VALUES (?)", (SCHEMA_VERSION,))
+            elif row["version"] < SCHEMA_VERSION:
+                # The script above has just added whatever the older version was
+                # missing, so recording the new number is the whole migration.
+                conn.execute("UPDATE schema_info SET version = ?", (SCHEMA_VERSION,))
 
     # -- connection handling ---------------------------------------------
     def _connect(self) -> sqlite3.Connection:
@@ -401,6 +481,117 @@ class Index:
             self._write("DELETE FROM events WHERE started_at < ?", (cutoff,))
         return events
 
+    # -- stills -----------------------------------------------------------
+    def add_still(
+        self,
+        camera_id: str,
+        path: str | Path,
+        captured_at: float | None = None,
+        *,
+        type: str = "motion",
+        score: float | None = None,
+        label: str | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        size_bytes: int = 0,
+        event_id: int | None = None,
+        box: tuple[float, float, float, float] | None = None,
+    ) -> int:
+        """Record a JPEG that is already on disk. Returns its row id."""
+        cursor = self._write(
+            "INSERT INTO stills (camera_id, path, captured_at, type, score, label, width, "
+            "height, size_bytes, event_id, box) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                camera_id,
+                str(path),
+                captured_at or time.time(),
+                type,
+                score,
+                label,
+                width,
+                height,
+                size_bytes,
+                event_id,
+                json.dumps([round(float(v), 5) for v in box]) if box else None,
+            ),
+        )
+        return int(cursor.lastrowid or 0)
+
+    def get_still(self, still_id: int) -> Still | None:
+        rows = self._query("SELECT * FROM stills WHERE id = ?", (still_id,))
+        return Still.from_row(rows[0]) if rows else None
+
+    def list_stills(
+        self,
+        *,
+        since: float | None = None,
+        until: float | None = None,
+        types: list[str] | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[Still]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if since is not None:
+            clauses.append("captured_at >= ?")
+            params.append(since)
+        if until is not None:
+            clauses.append("captured_at < ?")
+            params.append(until)
+        if types:
+            clauses.append(f"type IN ({','.join('?' * len(types))})")
+            params.extend(types)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.extend([limit, offset])
+        rows = self._query(
+            f"SELECT * FROM stills {where} ORDER BY captured_at DESC LIMIT ? OFFSET ?",
+            tuple(params),
+        )
+        return [Still.from_row(r) for r in rows]
+
+    def stills_for_event(self, event_id: int) -> list[Still]:
+        rows = self._query(
+            "SELECT * FROM stills WHERE event_id = ? ORDER BY captured_at ASC", (event_id,)
+        )
+        return [Still.from_row(r) for r in rows]
+
+    def oldest_stills(self, limit: int = 500) -> list[Still]:
+        """Deletion candidates for the janitor, oldest first."""
+        rows = self._query(
+            "SELECT * FROM stills ORDER BY captured_at ASC LIMIT ?", (limit,)
+        )
+        return [Still.from_row(r) for r in rows]
+
+    def delete_still(self, still_id: int) -> None:
+        """Drop the row outright.
+
+        Unlike a segment there is no tombstone: a still is written whole in one
+        step, so a row without a file can only mean the file is gone for good,
+        and keeping the row would just be a broken thumbnail in the gallery.
+        """
+        self._write("DELETE FROM stills WHERE id = ?", (still_id,))
+
+    def count_stills(self) -> int:
+        return int(self._query("SELECT COUNT(*) AS n FROM stills")[0]["n"])
+
+    def total_still_bytes(self) -> int:
+        rows = self._query("SELECT COALESCE(SUM(size_bytes), 0) AS total FROM stills")
+        return int(rows[0]["total"])
+
+    def still_days(self, limit: int = 60) -> list[tuple[str, int, int]]:
+        """``(YYYY-MM-DD, count, total_bytes)`` newest first, for the UI."""
+        rows = self._query(
+            "SELECT date(captured_at, 'unixepoch', 'localtime') AS day, COUNT(*) AS n, "
+            "COALESCE(SUM(size_bytes), 0) AS total FROM stills "
+            "GROUP BY day ORDER BY day DESC LIMIT ?",
+            (limit,),
+        )
+        return [(r["day"], r["n"], r["total"]) for r in rows]
+
+    def iter_all_stills(self) -> Iterator[Still]:
+        for row in self._query("SELECT * FROM stills"):
+            yield Still.from_row(row)
+
     # -- alerts -----------------------------------------------------------
     def record_alert(
         self, event_id: int | None, channel: str, status: str, detail: str | None = None
@@ -432,7 +623,10 @@ class Index:
             "SELECT (SELECT COUNT(*) FROM segments WHERE deleted_at IS NULL) AS segments, "
             "(SELECT COUNT(*) FROM events) AS events, "
             "(SELECT COALESCE(SUM(size_bytes),0) FROM segments WHERE deleted_at IS NULL) AS bytes,"
-            "(SELECT MIN(started_at) FROM segments WHERE deleted_at IS NULL) AS oldest"
+            "(SELECT MIN(started_at) FROM segments WHERE deleted_at IS NULL) AS oldest, "
+            "(SELECT COUNT(*) FROM stills) AS stills, "
+            "(SELECT COALESCE(SUM(size_bytes),0) FROM stills) AS still_bytes, "
+            "(SELECT MIN(captured_at) FROM stills) AS oldest_still"
         )
         return dict(rows[0])
 

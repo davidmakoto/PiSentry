@@ -17,7 +17,13 @@
     </a>
     <nav class="nav">
       <a href="/" class="{{ 'active' if nav == 'dashboard' }}">Live</a>
+      {# A stills camera has no recordings and never will, so it gets the
+         gallery in that slot rather than a link to an empty page. #}
+      {% if stills_mode %}
+      <a href="/stills" class="{{ 'active' if nav == 'stills' }}">Stills</a>
+      {% else %}
       <a href="/recordings" class="{{ 'active' if nav == 'recordings' }}">Recordings</a>
+      {% endif %}
       <a href="/events" class="{{ 'active' if nav == 'events' }}">Events</a>
       <a href="/settings" class="{{ 'active' if nav == 'settings' }}">Settings</a>
     </nav>

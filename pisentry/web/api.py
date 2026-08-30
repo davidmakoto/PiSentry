@@ -28,7 +28,7 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from pisentry.recording.index import Event, Index, Segment
+from pisentry.recording.index import Event, Index, Segment, Still
 from pisentry.web.deps import get_ctx, resolve_media_path, status_payload
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -51,6 +51,11 @@ MAX_LIMIT = 1000
 FIRST_CHUNK_TIMEOUT = 2.0
 
 EventTypeName = Literal["motion", "human"]
+
+#: Stills carry three kinds an event never does: ``heartbeat`` (the
+#: proof-of-life capture), ``interval`` (a frame kept by ``stills.keep: all``
+#: with nothing happening in it) and ``manual`` (an operator asked for one).
+StillTypeName = Literal["motion", "human", "heartbeat", "interval", "manual"]
 
 
 # ======================================================================
@@ -81,14 +86,29 @@ class EventOut(BaseModel):
     #: than making every client fetch the segment to subtract two numbers.
     offset: float | None = None
     thumbnail_url: str | None = None
+    #: Stills saved for this event, oldest first, so ``still_ids[0]`` is the
+    #: picture from the moment the event opened. Empty outside stills mode.
+    still_ids: list[int] = Field(default_factory=list)
     meta: dict[str, Any] = Field(default_factory=dict)
 
     @classmethod
-    def build(cls, event: Event, *, segment: Segment | None = None) -> EventOut:
+    def build(
+        cls,
+        event: Event,
+        *,
+        segment: Segment | None = None,
+        stills: list[Still] | None = None,
+    ) -> EventOut:
         duration = None if event.ended_at is None else max(0.0, event.ended_at - event.started_at)
         offset = None
         if segment is not None and segment.id == event.segment_id:
             offset = max(0.0, event.started_at - segment.started_at)
+        thumbnail_url = f"/api/events/{event.id}/thumbnail" if event.thumbnail else None
+        if thumbnail_url is None and stills:
+            # A stills camera writes no thumbnails -- the saved image is better
+            # than a re-encode of the preview, and one encode per event is real
+            # money on that board. The first still is the event's picture.
+            thumbnail_url = f"/api/stills/{stills[0].id}/image"
         return cls(
             id=event.id,
             camera_id=event.camera_id,
@@ -100,7 +120,8 @@ class EventOut(BaseModel):
             label=event.label,
             segment_id=event.segment_id,
             offset=offset,
-            thumbnail_url=f"/api/events/{event.id}/thumbnail" if event.thumbnail else None,
+            thumbnail_url=thumbnail_url,
+            still_ids=[still.id for still in stills] if stills else [],
             meta=event.meta,
         )
 
@@ -143,6 +164,42 @@ class SegmentDetailOut(SegmentOut):
     events: list[EventOut] = Field(default_factory=list)
 
 
+class StillOut(BaseModel):
+    """A saved JPEG as the UI consumes it. Note the absence of ``path``."""
+
+    id: int
+    camera_id: str
+    captured_at: float
+    type: str
+    score: float | None = None
+    label: str | None = None
+    width: int | None = None
+    height: int | None = None
+    size_bytes: int = 0
+    event_id: int | None = None
+    #: ``[x, y, w, h]`` as fractions of the frame, so the UI can draw the
+    #: detection over the image at whatever size it rendered.
+    box: list[float] | None = None
+    image_url: str
+
+    @classmethod
+    def build(cls, still: Still) -> StillOut:
+        return cls(
+            id=still.id,
+            camera_id=still.camera_id,
+            captured_at=still.captured_at,
+            type=still.type,
+            score=still.score,
+            label=still.label,
+            width=still.width,
+            height=still.height,
+            size_bytes=still.size_bytes,
+            event_id=still.event_id,
+            box=list(still.box) if still.box else None,
+            image_url=f"/api/stills/{still.id}/image",
+        )
+
+
 class AlertOut(BaseModel):
     """One row of the alert audit log."""
 
@@ -170,11 +227,15 @@ def _playable_duration(segment: Segment) -> float | None:
     return None
 
 
-def _attach_offsets(index: Index, events: list[Event]) -> list[EventOut]:
+def _attach_offsets(index: Index, events: list[Event], *, stills: bool = False) -> list[EventOut]:
     """Resolve each event's segment once, so offsets come back with the list.
 
     Events cluster into a handful of segments, so the per-segment cache keeps
     this to a few SQLite lookups even for a full page of events.
+
+    ``stills`` additionally attaches each event's saved images, which is what
+    gives a stills-mode event a picture. That is one indexed lookup per event
+    and is skipped entirely in video mode, where there are no stills to find.
     """
     cache: dict[int, Segment | None] = {}
     out: list[EventOut] = []
@@ -184,7 +245,8 @@ def _attach_offsets(index: Index, events: list[Event]) -> list[EventOut]:
             if event.segment_id not in cache:
                 cache[event.segment_id] = index.get_segment(event.segment_id)
             segment = cache[event.segment_id]
-        out.append(EventOut.build(event, segment=segment))
+        attached = index.stills_for_event(event.id) if stills else None
+        out.append(EventOut.build(event, segment=segment, stills=attached))
     return out
 
 
@@ -200,6 +262,13 @@ def _event_or_404(index: Index, event_id: int) -> Event:
     if event is None:
         raise HTTPException(status_code=404, detail=f"event {event_id} not found")
     return event
+
+
+def _still_or_404(index: Index, still_id: int) -> Still:
+    still = index.get_still(still_id)
+    if still is None:
+        raise HTTPException(status_code=404, detail=f"still {still_id} not found")
+    return still
 
 
 # ======================================================================
@@ -305,15 +374,15 @@ def read_events(
     limit: int = Query(default=100, ge=1, le=MAX_LIMIT),
     offset: int = Query(default=0, ge=0),
 ) -> list[EventOut]:
-    index = get_ctx(request).index
-    events = index.list_events(
+    ctx = get_ctx(request)
+    events = ctx.index.list_events(
         since=since,
         until=until,
         types=list(types) if types else None,
         limit=limit,
         offset=offset,
     )
-    return _attach_offsets(index, events)
+    return _attach_offsets(ctx.index, events, stills=ctx.config.stills.enabled)
 
 
 @router.get(
@@ -323,10 +392,12 @@ def read_events(
     summary="One event",
 )
 def read_event(request: Request, event_id: int) -> EventOut:
-    index = get_ctx(request).index
+    ctx = get_ctx(request)
+    index = ctx.index
     event = _event_or_404(index, event_id)
     segment = index.get_segment(event.segment_id) if event.segment_id is not None else None
-    return EventOut.build(event, segment=segment)
+    stills = index.stills_for_event(event.id) if ctx.config.stills.enabled else None
+    return EventOut.build(event, segment=segment, stills=stills)
 
 
 @router.get(
@@ -348,6 +419,71 @@ def read_event_thumbnail(request: Request, event_id: int) -> FileResponse:
     if path is None:
         raise HTTPException(status_code=404, detail=f"event {event_id} thumbnail is not available")
     # Thumbnails never change once written, so let the browser keep them.
+    return FileResponse(
+        path, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"}
+    )
+
+
+# ======================================================================
+# Stills
+# ======================================================================
+@router.get("/still-days", response_model=list[DayOut], summary="Days that have stills")
+def read_still_days(
+    request: Request,
+    limit: int = Query(default=60, ge=1, le=366),
+) -> list[DayOut]:
+    days = get_ctx(request).index.still_days(limit=limit)
+    return [DayOut(day=day, segments=count, bytes=total) for day, count, total in days]
+
+
+@router.get("/stills", response_model=list[StillOut], summary="List saved stills")
+def read_stills(
+    request: Request,
+    since: float | None = Query(default=None, description="Unix seconds, inclusive"),
+    until: float | None = Query(default=None, description="Unix seconds, exclusive"),
+    types: list[StillTypeName] | None = Query(
+        default=None, description="Repeatable; human, motion, heartbeat, interval and/or manual"
+    ),
+    limit: int = Query(default=100, ge=1, le=MAX_LIMIT),
+    offset: int = Query(default=0, ge=0),
+) -> list[StillOut]:
+    stills = get_ctx(request).index.list_stills(
+        since=since,
+        until=until,
+        types=list(types) if types else None,
+        limit=limit,
+        offset=offset,
+    )
+    return [StillOut.build(still) for still in stills]
+
+
+@router.get(
+    "/stills/{still_id}",
+    response_model=StillOut,
+    responses={404: {"description": "Unknown still"}},
+    summary="One still",
+)
+def read_still(request: Request, still_id: int) -> StillOut:
+    return StillOut.build(_still_or_404(get_ctx(request).index, still_id))
+
+
+@router.get(
+    "/stills/{still_id}/image",
+    response_class=FileResponse,
+    responses={
+        200: {"content": {"image/jpeg": {}}},
+        404: {"description": "Unknown still, or its file is gone"},
+    },
+    summary="A still's JPEG",
+)
+def read_still_image(request: Request, still_id: int) -> FileResponse:
+    """Same containment rule as the video route; the id is the only input."""
+    ctx = get_ctx(request)
+    still = _still_or_404(ctx.index, still_id)
+    path = resolve_media_path(still.path, [ctx.config.stills.directory])
+    if path is None:
+        raise HTTPException(status_code=404, detail=f"still {still_id} file is not available")
+    # A still never changes once written, so let the browser keep it.
     return FileResponse(
         path, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"}
     )

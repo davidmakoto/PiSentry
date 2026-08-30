@@ -9,6 +9,15 @@
 #     PISENTRY_ALERTS__TWILIO__AUTH_TOKEN=...
 # Put SECRETS in the environment, never in this file.
 
+# What this camera stores.
+#   video   continuous H.264 recording into MP4 segments. The default, and what
+#           the rest of this file is written for. Needs a Pi 4 or Pi 5.
+#   stills  no video encoder at all: grab one image every few seconds, look for
+#           a person in it, keep the ones that had one. This is the variant
+#           that fits on a Pi Zero W -- start from config.zero.example.yaml
+#           rather than editing this file, and see docs/ZERO.md.
+mode: video
+
 camera:
   # picamera2 = real CSI camera module. synthetic = generated frames, for
   # developing on a laptop with no camera attached.

@@ -5,16 +5,34 @@ overridden with an environment variable using the ``PISENTRY_`` prefix and
 double underscores for nesting, e.g. ``PISENTRY_WEB__PORT=9000`` or
 ``PISENTRY_ALERTS__TWILIO__AUTH_TOKEN=...``. Secrets should always come from the
 environment rather than the YAML file.
+
+``mode`` picks one of the two shapes the whole application can take:
+
+``video``   the default -- continuous H.264 recording into MP4 segments, with
+            motion and optional human detection marking the timeline. Needs a
+            Pi 4 or Pi 5.
+``stills``  the small-board variant (``config.zero.example.yaml``) -- no video
+            encoder anywhere, no ffmpeg, no segments. The camera grabs one
+            image at a time and only the images a detector vouched for are
+            kept. This is what fits on a Pi Zero W. See ``docs/ZERO.md``.
+
+Because that choice implies half a dozen other settings, ``mode: stills``
+adjusts them rather than making the operator keep them consistent by hand; the
+adjustments are all in :meth:`Config._apply_mode` and every one of them is
+visible afterwards in ``pisentry config``.
 """
 
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
 import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
+
+log = logging.getLogger(__name__)
 
 ENV_PREFIX = "PISENTRY_"
 DEFAULT_CONFIG_PATHS = (
@@ -24,17 +42,34 @@ DEFAULT_CONFIG_PATHS = (
 
 Size = Annotated[tuple[int, int], Field(description="(width, height) in pixels")]
 
+#: Capture backends that produce single images and no encoded video at all.
+#: ``Config._apply_mode`` swaps a video backend for its still counterpart, so
+#: ``mode`` stays the only setting an operator has to think about.
+STILL_BACKENDS = ("picamera2-still", "synthetic-still")
+
+#: Video backend -> the still backend that drives the same hardware.
+STILL_BACKEND_FOR = {"picamera2": "picamera2-still", "synthetic": "synthetic-still"}
+
+#: Headroom between the still capture cadence and the analysis rate limit, so a
+#: grab that arrives a few milliseconds early is not thrown away. See
+#: ``Config._apply_mode``.
+ANALYSIS_FPS_MARGIN = 1.5
+
 
 class CameraConfig(BaseModel):
     """How frames are produced."""
 
-    backend: Literal["picamera2", "synthetic"] = "picamera2"
-    #: Full-resolution stream that gets encoded to disk.
+    backend: Literal["picamera2", "synthetic", "picamera2-still", "synthetic-still"] = "picamera2"
+    #: Full-resolution stream. In ``video`` mode it is encoded to H.264 and
+    #: written to disk; in ``stills`` mode it is the resolution of the saved
+    #: JPEGs. Either way it is the picture a human ends up looking at.
     main_size: Size = (1920, 1080)
     #: Small stream used for the live preview and for motion/human analysis.
     lores_size: Size = (640, 360)
+    #: Sensor frame rate. In ``stills`` mode this is only how fast the sensor
+    #: runs; how often a frame is actually read is ``stills.interval_seconds``.
     fps: int = Field(default=15, ge=1, le=60)
-    #: H.264 bitrate in bits per second.
+    #: H.264 bitrate in bits per second. Unused in ``stills`` mode.
     bitrate: int = Field(default=4_000_000, ge=100_000)
     #: Seconds between forced keyframes. Also the finest segment-rotation granularity.
     keyframe_interval_seconds: float = Field(default=2.0, gt=0)
@@ -78,6 +113,34 @@ class RecordingConfig(BaseModel):
     thumbnail_directory: Path = Path("data/thumbnails")
 
 
+class StillsConfig(BaseModel):
+    """Still-image capture: what ``mode: stills`` stores instead of video.
+
+    The saved image is ``camera.main_size`` at ``jpeg_quality``; detection still
+    runs on ``camera.lores_size``, exactly as it does in video mode.
+    """
+
+    enabled: bool = False
+    directory: Path = Path("data/stills")
+    jpeg_quality: int = Field(default=80, ge=10, le=95)
+    #: Seconds between sensor grabs. This is the whole duty cycle of a stills
+    #: camera: everything downstream -- detection, saving, alerting -- happens
+    #: at most once per grab.
+    interval_seconds: float = Field(default=2.0, gt=0, le=3600)
+    #: Which grabs are worth a file on disk. ``human`` (the default) keeps only
+    #: frames a person was detected in, which is what makes a 512 MB board with
+    #: an SD card a viable camera. ``all`` is effectively a timelapse.
+    keep: Literal["human", "motion", "all"] = "human"
+    #: Images saved per event before the burst stops. One picture of a person
+    #: is evidence; four is a sequence you can actually read.
+    max_per_event: int = Field(default=4, ge=1, le=100)
+    #: Floor on the gap between two saved images, whatever asked for them.
+    min_interval_seconds: float = Field(default=2.0, ge=0)
+    #: Also save one image this often regardless of what was detected, as
+    #: proof the camera still sees what you think it sees. ``None`` disables it.
+    heartbeat_seconds: float | None = Field(default=None, gt=0)
+
+
 class RetentionConfig(BaseModel):
     """Automatic pruning of old footage. Oldest segments are deleted first."""
 
@@ -89,6 +152,12 @@ class RetentionConfig(BaseModel):
     #: Keep pruning until at least this much free space exists on the volume.
     min_free_bytes: int = 2 * 1024**3
     check_interval_seconds: int = Field(default=300, ge=10)
+    #: Cap on the number of stored stills, enforced oldest-first. A count is
+    #: the limit that means something for images: they are small enough that a
+    #: byte budget lets tens of thousands of files accumulate first, and a
+    #: directory that size is slow to list on an SD card.
+    #: ``None`` disables the count cap. Ignored outside ``mode: stills``.
+    max_stills: int | None = Field(default=20_000, ge=1)
 
     @field_validator("max_bytes", "min_free_bytes", mode="before")
     @classmethod
@@ -129,10 +198,18 @@ class MotionConfig(BaseModel):
 
 
 class HumanDetectionConfig(BaseModel):
-    """Optional ML stage that classifies motion events as person / not person."""
+    """Optional ML stage that classifies motion events as person / not person.
+
+    Two model shapes are supported and told apart by their output tensors:
+    a COCO-style **detector** (SSD MobileNet, boxes + classes + scores) and a
+    whole-frame **classifier** (the 96x96 person/no-person model), which is
+    small enough to run on a board without NEON. See
+    :mod:`pisentry.events.detector`.
+    """
 
     enabled: bool = False
-    #: TFLite model with a COCO-style "person" class (e.g. SSD MobileNet v2).
+    #: TFLite model with a COCO-style "person" class (e.g. SSD MobileNet v2),
+    #: or a two-class person/no-person classifier.
     model_path: Path | None = None
     labels_path: Path | None = None
     confidence: float = Field(default=0.5, gt=0, lt=1)
@@ -141,6 +218,10 @@ class HumanDetectionConfig(BaseModel):
     #: Cap detector invocations per second.
     max_fps: float = Field(default=2.0, gt=0, le=15)
     num_threads: int = Field(default=2, ge=1, le=8)
+    #: Override the class index that means "person". Only needed for a model
+    #: whose label map does not name it; the detector otherwise finds it
+    #: itself (index 0 for COCO SSD, 1 for the two-class classifier).
+    person_class_id: int | None = Field(default=None, ge=0)
 
     @model_validator(mode="after")
     def _needs_model(self) -> HumanDetectionConfig:
@@ -209,8 +290,12 @@ class WebConfig(BaseModel):
 class Config(BaseModel):
     """Top-level application configuration."""
 
+    #: ``video`` records continuously; ``stills`` only ever grabs images. See
+    #: the module docstring and ``docs/ZERO.md``.
+    mode: Literal["video", "stills"] = "video"
     camera: CameraConfig = Field(default_factory=CameraConfig)
     recording: RecordingConfig = Field(default_factory=RecordingConfig)
+    stills: StillsConfig = Field(default_factory=StillsConfig)
     retention: RetentionConfig = Field(default_factory=RetentionConfig)
     streaming: StreamingConfig = Field(default_factory=StreamingConfig)
     events: EventsConfig = Field(default_factory=EventsConfig)
@@ -222,14 +307,71 @@ class Config(BaseModel):
     #: future multi-camera setup can share one index.
     camera_id: str = "cam0"
 
+    @model_validator(mode="after")
+    def _apply_mode(self) -> Config:
+        """Make the rest of the config agree with ``mode``.
+
+        Everything here follows from one fact: a stills camera has no video
+        encoder. Rather than making the operator keep five settings consistent
+        with that (and debug a Pi Zero that silently records nothing because
+        one of them was missed), ``mode`` is authoritative and the derived
+        values are adjusted, loudly where the file said otherwise. The result
+        is what ``pisentry config`` prints, so nothing here is invisible.
+        """
+        if self.mode == "video":
+            if self.camera.backend in STILL_BACKENDS:
+                raise ValueError(
+                    f"camera.backend {self.camera.backend!r} only grabs images and cannot "
+                    "record video. Set mode: stills, or choose a video backend."
+                )
+            if self.stills.enabled:
+                raise ValueError(
+                    "stills.enabled needs mode: stills. In video mode the sensor's full "
+                    "resolution is committed to the H.264 encoder, so there is no "
+                    "full-size still to save."
+                )
+            return self
+
+        self.stills.enabled = True
+        self.camera.backend = STILL_BACKEND_FOR.get(  # type: ignore[assignment]
+            self.camera.backend, self.camera.backend
+        )
+        if self.recording.enabled:
+            # Only worth a line when the file actually asked for recording;
+            # the default True would otherwise warn on every stills install.
+            if "enabled" in self.recording.model_fields_set:
+                log.warning(
+                    "mode: stills disables recording.enabled -- a stills camera has no "
+                    "video encoder. Remove the setting to silence this."
+                )
+            self.recording.enabled = False
+
+        # The still source pushes one analysis frame per grab. If the pipeline's
+        # rate limit is tighter than that cadence it discards frames the sensor
+        # was woken up for, and detection silently never runs. The margin is
+        # load-bearing: at exactly 1/interval the limit sits *on* the arrival
+        # rate, and ordinary jitter would then drop roughly every other frame.
+        needed_fps = ANALYSIS_FPS_MARGIN / float(self.stills.interval_seconds)
+        if self.events.motion.analysis_fps < needed_fps:
+            self.events.motion.analysis_fps = min(30.0, needed_fps)
+        return self
+
     def ensure_directories(self) -> None:
         """Create every directory the app writes to."""
-        for path in (
-            self.recording.directory,
-            self.recording.thumbnail_directory,
-            self.database_path.parent,
-        ):
+        paths = [self.recording.thumbnail_directory, self.database_path.parent]
+        paths.append(self.stills.directory if self.stills.enabled else self.recording.directory)
+        for path in paths:
             path.mkdir(parents=True, exist_ok=True)
+
+    @property
+    def media_directory(self) -> Path:
+        """Where the bulk of what this camera stores lands.
+
+        Retention budgets, the free-space figure on the dashboard and the
+        installer's disk check all mean "the directory the pictures are in",
+        which is a different directory in each mode.
+        """
+        return self.stills.directory if self.stills.enabled else self.recording.directory
 
 
 _SIZE_UNITS = {

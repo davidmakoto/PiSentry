@@ -1,4 +1,4 @@
-"""Disk janitor: keeps recorded footage inside its configured budget.
+"""Disk janitor: keeps stored media inside its configured budget.
 
 A camera that records continuously fills any disk given enough time, and a Pi
 whose SD card is full stops recording, stops writing its index, and usually
@@ -12,6 +12,12 @@ Three independent limits are enforced on every pass, all by deleting the
 ``max_age_days``    wall-clock age of a segment (also prunes old events);
 ``min_free_bytes``  free space on the volume the recordings live on -- the only
                     limit that notices other software filling the same disk.
+
+In stills mode the same three limits apply to the ``stills`` table instead, plus
+one that only makes sense for images: ``max_stills`` caps how many files there
+are. Images are small enough that a byte budget lets a directory grow to tens of
+thousands of entries before it bites, and a directory that size is slow to list
+on an SD card long before it is large.
 
 Two safety rules matter more than any of them:
 
@@ -39,7 +45,7 @@ from pathlib import Path
 from typing import Any
 
 from pisentry.config import Config
-from pisentry.recording.index import Index, Segment
+from pisentry.recording.index import Index, Segment, Still
 
 log = logging.getLogger(__name__)
 
@@ -65,6 +71,11 @@ ORPHAN_GRACE_SECONDS = 3600.0
 #: events we simply did not look at.
 EVENT_SCAN_LIMIT = 100_000
 
+#: The same idea for the stills orphan sweep: above this many rows, walking the
+#: tree and holding every referenced path in memory stops being something to do
+#: on a 512 MB board every five minutes.
+STILL_SCAN_LIMIT = 200_000
+
 
 @dataclass(slots=True)
 class _Budget:
@@ -79,7 +90,14 @@ class _Budget:
     def reason_to_delete(self, segment: Segment) -> str | None:
         """Which limit (if any) requires this segment to go. Order matters:
         age is a promise to the user, the other two are pressure."""
-        if self.age_cutoff is not None and segment.started_at < self.age_cutoff:
+        return self._reason(segment.started_at)
+
+    def reason_to_delete_still(self, still: Still) -> str | None:
+        """The same three limits, applied to a saved image."""
+        return self._reason(still.captured_at)
+
+    def _reason(self, created_at: float) -> str | None:
+        if self.age_cutoff is not None and created_at < self.age_cutoff:
             return "max_age_days"
         if self.max_bytes is not None and self.total_bytes > self.max_bytes:
             return "max_bytes"
@@ -94,6 +112,7 @@ class _Totals:
 
     passes: int = 0
     segments_deleted: int = 0
+    stills_deleted: int = 0
     bytes_reclaimed: int = 0
     events_deleted: int = 0
     thumbnails_deleted: int = 0
@@ -108,7 +127,11 @@ class RetentionManager:
         self.config = config
         self.index = index
         self._retention = config.retention
-        self._directory = Path(config.recording.directory)
+        self._stills_mode = bool(config.stills.enabled)
+        # The directory that actually fills up, which is a different one per
+        # mode. Free space, the empty-directory sweep and the byte budget all
+        # have to mean the same tree.
+        self._directory = Path(config.media_directory)
         self._thumbnails = Path(config.recording.thumbnail_directory)
         self._totals = _Totals()
         self._lifecycle = threading.Lock()
@@ -184,6 +207,8 @@ class RetentionManager:
         now = time.time()
         result: dict[str, Any] = {
             "segments_deleted": 0,
+            "stills_deleted": 0,
+            "orphan_stills_removed": 0,
             "bytes_reclaimed": 0,
             "events_deleted": 0,
             "thumbnails_deleted": 0,
@@ -194,8 +219,10 @@ class RetentionManager:
         }
         for step in (
             self._prune_segments,
+            self._prune_stills,
             self._prune_events,
             self._sweep_thumbnails,
+            self._sweep_stills,
             self._sweep_empty_directories,
             self._purge_tombstones,
         ):
@@ -211,16 +238,18 @@ class RetentionManager:
         with self._totals.lock:
             self._totals.passes += 1
             self._totals.segments_deleted += result["segments_deleted"]
+            self._totals.stills_deleted += result["stills_deleted"]
             self._totals.bytes_reclaimed += result["bytes_reclaimed"]
             self._totals.events_deleted += result["events_deleted"]
             self._totals.thumbnails_deleted += result["thumbnails_deleted"]
             self._totals.directories_removed += result["directories_removed"]
         self._last_run_at = now
         self._last_result = result
-        if result["segments_deleted"]:
+        if result["segments_deleted"] or result["stills_deleted"]:
             log.info(
-                "retention pruned %d segment(s), %d bytes (%s)",
+                "retention pruned %d segment(s), %d still(s), %d bytes (%s)",
                 result["segments_deleted"],
+                result["stills_deleted"],
                 result["bytes_reclaimed"],
                 result["reasons"],
             )
@@ -301,6 +330,107 @@ class RetentionManager:
             self._last_error = str(exc)
             return None
         return size
+
+    def _prune_stills(self, result: dict[str, Any], now: float) -> None:
+        """Delete oldest-first until size, age, free space and count all fit.
+
+        Unlike segments there is nothing being written that a delete could pull
+        the floor out from under: a still is created whole by a rename. The
+        newest one is still protected, so a camera that has just seen somebody
+        cannot have that picture reclaimed a moment later.
+        """
+        if not self._stills_mode:
+            return
+        max_age = self._retention.max_age_days
+        budget = _Budget(
+            total_bytes=self._total_bytes(),
+            free_bytes=self._free_bytes(),
+            max_bytes=self._retention.max_bytes,
+            min_free_bytes=self._retention.min_free_bytes,
+            age_cutoff=now - max_age * SECONDS_PER_DAY if max_age is not None else None,
+        )
+        max_stills = self._retention.max_stills
+        remaining = self.index.count_stills() if max_stills is not None else 0
+        candidates = self.index.oldest_stills(limit=PRUNE_BATCH)
+        newest_id = self._newest_still_id()
+        reasons: dict[str, int] = dict(result.get("reasons") or {})
+        for still in candidates:
+            if still.id == newest_id:
+                break
+            over_count = max_stills is not None and remaining > max_stills
+            reason = "max_stills" if over_count else budget.reason_to_delete_still(still)
+            if reason is None:
+                break
+            freed = self._delete_still_file(still, result)
+            if freed is None:
+                continue  # could not remove the file; leave the row alone
+            try:
+                self.index.delete_still(still.id)
+            except Exception as exc:  # noqa: BLE001 - keep going, retry next pass
+                result["errors"].append(f"delete_still({still.id}): {exc}")
+                continue
+            reasons[reason] = reasons.get(reason, 0) + 1
+            result["stills_deleted"] += 1
+            result["bytes_reclaimed"] += freed
+            budget.total_bytes -= still.size_bytes
+            budget.free_bytes = self._free_bytes()
+            remaining -= 1
+        result["reasons"] = reasons
+
+    def _delete_still_file(self, still: Still, result: dict[str, Any]) -> int | None:
+        """Remove one still. Returns bytes freed, or ``None`` on failure."""
+        try:
+            size = still.path.stat().st_size
+        except OSError:
+            size = still.size_bytes
+        try:
+            still.path.unlink()
+        except FileNotFoundError:
+            log.debug("still %d file already gone: %s", still.id, still.path)
+            return 0
+        except OSError as exc:
+            log.error("cannot delete %s: %s", still.path, exc)
+            result["errors"].append(f"unlink({still.path}): {exc}")
+            self._last_error = str(exc)
+            return None
+        return size
+
+    def _sweep_stills(self, result: dict[str, Any], now: float) -> None:
+        """Delete image files no row references.
+
+        The writer puts the file on disk before the index row on purpose, so a
+        crash in between leaves a JPEG (or a ``.part``) nothing points at. Same
+        grace window as the thumbnail sweep, for the same reason: a file that
+        young may belong to a row about to be written.
+        """
+        if not self._stills_mode or not self._directory.is_dir():
+            return
+        count = self.index.count_stills()
+        if count >= STILL_SCAN_LIMIT:
+            log.warning("too many stills to sweep safely (%d); skipping", count)
+            return
+        referenced = {str(still.path) for still in self.index.iter_all_stills()}
+        for day in sorted(self._directory.iterdir()):
+            if not day.is_dir():
+                continue
+            for entry in day.iterdir():
+                if not entry.is_file() or str(entry) in referenced:
+                    continue
+                try:
+                    if now - entry.stat().st_mtime < ORPHAN_GRACE_SECONDS:
+                        continue
+                    entry.unlink()
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    result["errors"].append(f"unlink({entry}): {exc}")
+                    continue
+                log.debug("removed orphaned still %s", entry)
+                # Counted apart from stills_deleted: those are indexed images
+                # the budget required us to drop, these are files nothing ever
+                # pointed at. Merging them would make the pass claim it
+                # reclaimed history it never had.
+                result["orphan_stills_removed"] += 1
 
     def _prune_events(self, result: dict[str, Any], now: float) -> None:
         """Drop events past the age limit, taking their thumbnails with them."""
@@ -386,8 +516,16 @@ class RetentionManager:
         newest = self.index.list_segments(limit=1, include_incomplete=True)
         return newest[0].id if newest else None
 
+    def _newest_still_id(self) -> int | None:
+        """Id of the most recent still, which is never a deletion candidate."""
+        newest = self.index.list_stills(limit=1)
+        return newest[0].id if newest else None
+
     def _total_bytes(self) -> int:
+        """Bytes of media this camera is responsible for, in the mode it is in."""
         try:
+            if self._stills_mode:
+                return self.index.total_still_bytes()
             return self.index.total_recorded_bytes()
         except Exception:  # noqa: BLE001 - status must never raise
             return 0
@@ -430,15 +568,18 @@ class RetentionManager:
             "enabled": self._retention.enabled,
             "running": thread is not None and thread.is_alive(),
             "check_interval_seconds": self._retention.check_interval_seconds,
+            "directory": str(self._directory),
             "limits": {
                 "max_bytes": self._retention.max_bytes,
                 "max_age_days": self._retention.max_age_days,
                 "min_free_bytes": self._retention.min_free_bytes,
+                "max_stills": self._retention.max_stills if self._stills_mode else None,
             },
             "total_bytes": self._total_bytes(),
             "free_bytes": self._free_bytes(),
             "passes": totals.passes,
             "segments_deleted": totals.segments_deleted,
+            "stills_deleted": totals.stills_deleted,
             "bytes_reclaimed": totals.bytes_reclaimed,
             "events_deleted": totals.events_deleted,
             "thumbnails_deleted": totals.thumbnails_deleted,

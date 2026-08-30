@@ -291,6 +291,27 @@ h2 { font-size: 15px; letter-spacing: .01em; }
 }
 .event-meta { display: grid; gap: 2px; margin-top: 6px; font-size: 12px; }
 
+/* -- stills ----------------------------------------------------------- */
+.still-grid {
+  list-style: none; margin: 0; padding: 0;
+  display: grid; gap: 12px;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+}
+/* The frame is the positioning context for the detection box, which is
+   expressed in percentages so it tracks the image at any rendered size. */
+.still-frame {
+  position: relative; display: block;
+  border-radius: var(--radius-sm); overflow: hidden; background: var(--bg-inset);
+}
+.still-frame img { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; display: block; }
+.still-box {
+  position: absolute; pointer-events: none;
+  border: 2px solid var(--human); border-radius: 2px;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, .5);
+}
+.badge.heartbeat, .badge.interval { background: var(--line-soft); color: var(--text-dim); }
+.badge.manual { background: rgba(74, 158, 255, .18); color: var(--accent); }
+
 /* -- settings --------------------------------------------------------- */
 .layout-settings {
   display: grid; gap: var(--gap);

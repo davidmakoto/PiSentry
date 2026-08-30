@@ -58,13 +58,22 @@ HTML pages get a rendered error page rather than JSON.
 | GET | `/api/events` | Motion / human events, newest first |
 | GET | `/api/events/{id}` | One event |
 | GET | `/api/events/{id}/thumbnail` | The event's JPEG |
+| GET | `/api/still-days` | Calendar days that have stills |
+| GET | `/api/stills` | Saved stills, newest first |
+| GET | `/api/stills/{id}` | One still |
+| GET | `/api/stills/{id}/image` | The JPEG itself |
 | GET | `/api/alerts` | Alert audit log |
 | GET | `/stream.mjpg` | Live MJPEG stream |
 | GET | `/snapshot.jpg` | Single still frame |
 | GET | `/healthz` | Liveness probe |
 
-Browser pages — `/`, `/recordings`, `/events`, `/settings` — are server-rendered
-HTML and are documented at the end.
+Browser pages — `/`, `/recordings`, `/stills`, `/events`, `/settings` — are
+server-rendered HTML and are documented at the end.
+
+Every endpoint exists in both modes; which ones return anything depends on
+`mode`. A `video` camera has segments and no stills, a `stills` camera the
+reverse, and `/api/status` reports which it is. The rest — events, alerts,
+status, live media — is identical.
 
 ---
 
@@ -77,6 +86,7 @@ running reports `null` rather than failing the request.
 {
   "running": true,
   "started_at": 1717000000.0,
+  "mode": "video",
   "camera_id": "cam0",
   "site_name": "PiSentry",
   "degraded": ["human detection: model not found"],
@@ -107,9 +117,11 @@ running reports `null` rather than failing the request.
   "alerts":    { "running": false, "enabled": false, "queued": 0,
                  "sent": 0, "failed": 0, "suppressed": 0, "dropped": 0,
                  "channels": [] },
+  "stills": null,
   "viewers": 1,
   "index": {"segments": 411, "events": 27, "bytes": 44000000000,
-            "oldest": 1716000000.0},
+            "oldest": 1716000000.0,
+            "stills": 0, "still_bytes": 0, "oldest_still": null},
   "disk": {"path": "/var/lib/pisentry/recordings", "total": 62000000000,
            "used": 52000000000, "free": 9000000000}
 }
@@ -120,8 +132,29 @@ a banner in the UI), `events.frames_dropped` and `recorder.dropped_chunks` (the
 Pi cannot keep up), and `disk.free` against `retention.limits.min_free_bytes`.
 
 `disk` is `null` only if the volume cannot be stat'ed. `camera`, `recorder`,
-`retention`, `events` and `alerts` are `null` when that component is not
-configured.
+`stills`, `retention`, `events` and `alerts` are `null` when that component is
+not configured — and `recorder` and `stills` are mutually exclusive, since
+`mode` decides which one exists.
+
+In `mode: stills`, `recorder` is `null` and `stills` carries the writer's own
+counters. They are the first place to look when a stills camera is not storing
+anything, because each way a capture can be turned down is counted separately:
+
+```json
+"stills": {"enabled": true, "directory": "/var/lib/pisentry/stills",
+           "keep": "human", "interval_seconds": 2.0,
+           "min_interval_seconds": 2.0, "max_per_event": 4,
+           "heartbeat_seconds": 3600.0,
+           "saved": 138, "skipped_policy": 41022, "skipped_rate_limited": 96,
+           "skipped_burst_cap": 12, "errors": 0,
+           "last_saved_at": 1717003512.4,
+           "last_path": "/var/lib/pisentry/stills/2026-01-02/still-20260102-114512-human.jpg",
+           "last_error": null}
+```
+
+A large `skipped_policy` is normal and is the design working: with
+`keep: human` every frame nobody was in is turned down here. `disk` follows the
+mode too — it reports the volume holding `stills.directory`.
 
 ## `GET /api/days`
 
@@ -239,6 +272,56 @@ The event's JPEG, `Content-Type: image/jpeg` with
 The same containment check as the video route applies, against
 `recording.thumbnail_directory`.
 
+## `GET /api/still-days`
+
+Calendar days that have saved stills, newest first. Same shape as `/api/days`:
+`[{"day": "2026-01-02", "segments": 41, "bytes": 5033216}]` — the count field
+keeps its name so one client can render either mode.
+
+## `GET /api/stills`
+
+Saved JPEGs, newest first. Empty outside `mode: stills`.
+
+| Parameter | Type | Default | Notes |
+|---|---|---|---|
+| `since` | float | — | Unix seconds, inclusive |
+| `until` | float | — | Unix seconds, exclusive |
+| `types` | string | — | `human`, `motion`, `heartbeat`, `interval` or `manual`. **Repeatable**. Anything else is `422` |
+| `limit` | int | `100` | 1–1000 |
+| `offset` | int | `0` | ≥ 0 |
+
+```json
+[{"id": 913, "camera_id": "zero0", "captured_at": 1717003512.4,
+  "type": "human", "score": 0.87, "label": "person",
+  "width": 1280, "height": 720, "size_bytes": 121944, "event_id": 27,
+  "box": [0.31, 0.12, 0.22, 0.61],
+  "image_url": "/api/stills/913/image"}]
+```
+
+- `type` is the kind of capture: `human` and `motion` mirror the event types,
+  `heartbeat` is the proof-of-life capture (`stills.heartbeat_seconds`),
+  `interval` is a frame with nothing happening in it — only `stills.keep: all`
+  keeps those — and `manual` is an operator-requested one.
+- `box` is `[x, y, w, h]` as **fractions of the frame**, not pixels, so it can
+  be drawn over the image at whatever size the client rendered it. It is `null`
+  when there was no detection, and covers the whole frame when the model was a
+  whole-frame classifier (see `docs/ZERO.md`).
+- `event_id` is `null` for a heartbeat or a manual capture, and for a still
+  whose event has since been pruned by retention.
+- `width` / `height` describe the configured capture size.
+
+## `GET /api/stills/{still_id}`
+
+One still, same shape. `404` if unknown.
+
+## `GET /api/stills/{still_id}/image`
+
+The JPEG, `Content-Type: image/jpeg` with `Cache-Control: public, max-age=86400`
+— a still never changes once written.
+
+`404` when the still is unknown or its file is gone. The same containment check
+as the video route applies, against `stills.directory`.
+
 ## `GET /api/alerts`
 
 The alert audit log, newest first. Every delivery *attempt* appears here,
@@ -334,8 +417,14 @@ each other with them.
 |---|---|
 | `/` | — Live view, health, the last 8 events |
 | `/recordings` | `day` (`YYYY-MM-DD`), `segment` (int, wins over `day`), `t` (float ≥ 0, seek offset in seconds) |
+| `/stills` | `types` (repeatable), `day`, `limit` (1–500, default 120) |
 | `/events` | `types` (repeatable `motion`/`human`), `day`, `limit` (1–500, default 100) |
 | `/settings` | — Read-only effective config, secrets redacted |
+
+The navigation offers `/recordings` or `/stills` according to `mode`, never
+both. In `mode: stills`, `/recordings` answers `404` with a message pointing at
+`/stills` — that camera has no footage and never will, which is a different
+thing from having none yet.
 
 A malformed `day` gives `400`; a bad `types` gives `422`. Static assets are
 under `/static/`.
@@ -362,6 +451,15 @@ curl -s "$PI/api/events?types=human&limit=10" | jq
 # Days with footage, then that day's segments
 curl -s $PI/api/days | jq -r '.[].day'
 curl -s "$PI/api/segments?since=$(date -d 2024-05-04 +%s)&until=$(date -d 2024-05-05 +%s)" | jq
+
+# Stills mode: every picture a person was seen in today
+mkdir -p today
+curl -s "$PI/api/stills?types=human&since=$(date -d today +%s)" |
+  jq -r '.[].id' |
+  while read -r id; do curl -s -o "today/$id.jpg" "$PI/api/stills/$id/image"; done
+
+# Why a stills camera is not saving anything
+curl -s $PI/api/status | jq '.stills | {keep, saved, skipped_policy, last_error}'
 
 # Download one segment
 curl -o clip.mp4 $PI/api/segments/412/video
