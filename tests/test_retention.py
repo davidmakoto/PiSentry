@@ -379,6 +379,8 @@ def test_status_reports_limits_and_is_safe_before_any_pass(
         "max_bytes": 1024,
         "max_age_days": 7.0,
         "min_free_bytes": 512,
+        # The count cap only applies to stills, and this config is video mode.
+        "max_stills": None,
     }
     assert status["passes"] == 0
     assert status["last_run_at"] is None

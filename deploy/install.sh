@@ -10,11 +10,17 @@
 #
 # What it does:
 #   1. refuses to run on anything that is not a Raspberry Pi
-#   2. apt-installs python3-picamera2 and ffmpeg
+#   2. apt-installs python3-picamera2 and (video mode only) ffmpeg
 #   3. creates the pisentry system user and /var/lib/pisentry
 #   4. builds /opt/pisentry/venv --system-site-packages and installs the package
 #   5. seeds /etc/pisentry/config.yaml and /etc/pisentry/pisentry.env
 #   6. installs, enables and starts the systemd unit
+#
+# On a Pi Zero it installs the STILLS variant instead: no ffmpeg, no video
+# encoder, and config.zero.example.yaml as the starting configuration. That
+# board cannot record 1080p H.264 continuously and a camera that crash-loops
+# trying is worse than one that takes pictures. See docs/ZERO.md.
+# Override the choice with PISENTRY_PROFILE=zero or PISENTRY_PROFILE=video.
 
 set -euo pipefail
 
@@ -32,7 +38,13 @@ UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(dirname -- "${SCRIPT_DIR}")"
 
-APT_PACKAGES=(python3-picamera2 python3-venv ffmpeg)
+# ffmpeg is appended for the video profile only; a stills camera never encodes
+# video and the install is a big one to skip on a Zero's SD card.
+APT_PACKAGES=(python3-picamera2 python3-venv)
+
+# Set by detect_profile(): "video" or "zero".
+PROFILE=""
+EXAMPLE_CONFIG=""
 
 # ---------------------------------------------------------------------------
 # Output helpers
@@ -101,6 +113,41 @@ EOF
     exit 1
 }
 
+detect_profile() {
+    # Which of the two shapes of PiSentry this board can actually run. A Zero
+    # (single core, 512 MB, and on the original Zero W no NEON at all) cannot
+    # record continuously; it can take a picture every couple of seconds and
+    # look for a person in it, which is what the stills profile does.
+    local model
+    if [ -n "${PISENTRY_PROFILE:-}" ]; then
+        PROFILE="${PISENTRY_PROFILE}"
+        info "profile: ${PROFILE} (from PISENTRY_PROFILE)"
+    else
+        model="$(pi_model || true)"
+        if printf '%s' "${model}" | grep -qi 'zero'; then
+            PROFILE="zero"
+        else
+            PROFILE="video"
+        fi
+        info "profile: ${PROFILE}"
+    fi
+
+    case "${PROFILE}" in
+        zero)
+            EXAMPLE_CONFIG="${REPO_DIR}/config.zero.example.yaml"
+            info "stills mode: images only, no video encoder, ffmpeg not needed"
+            ;;
+        video)
+            EXAMPLE_CONFIG="${REPO_DIR}/config.example.yaml"
+            APT_PACKAGES+=(ffmpeg)
+            ;;
+        *)
+            die "unknown PISENTRY_PROFILE '${PROFILE}': use 'video' or 'zero'"
+            ;;
+    esac
+    [ -f "${EXAMPLE_CONFIG}" ] || die "missing ${EXAMPLE_CONFIG}"
+}
+
 # ---------------------------------------------------------------------------
 # 2. System packages
 # ---------------------------------------------------------------------------
@@ -166,8 +213,10 @@ create_service_user() {
 create_directories() {
     step "Creating state directories under ${STATE_DIR}"
     local directory
+    # `stills` is created in both profiles: it costs nothing, and it means
+    # switching an existing install to mode: stills needs no second run.
     for directory in "${STATE_DIR}" "${STATE_DIR}/recordings" "${STATE_DIR}/thumbnails" \
-                     "${STATE_DIR}/models"; do
+                     "${STATE_DIR}/stills" "${STATE_DIR}/models"; do
         mkdir -p "${directory}"
         chown "${SERVICE_USER}:${SERVICE_GROUP}" "${directory}"
         chmod 0750 "${directory}"
@@ -221,9 +270,8 @@ install_config() {
     if [ -f "${CONFIG_FILE}" ]; then
         info "keeping your existing ${CONFIG_FILE}"
     else
-        step "Installing default configuration to ${CONFIG_FILE}"
-        install -o root -g "${SERVICE_GROUP}" -m 0640 \
-            "${REPO_DIR}/config.example.yaml" "${CONFIG_FILE}"
+        step "Installing the ${PROFILE} configuration to ${CONFIG_FILE}"
+        install -o root -g "${SERVICE_GROUP}" -m 0640 "${EXAMPLE_CONFIG}" "${CONFIG_FILE}"
     fi
 
     if [ -f "${ENV_FILE}" ]; then
@@ -294,11 +342,16 @@ report() {
         warn "  systemctl status ${SERVICE_NAME}"
         warn "  journalctl -u ${SERVICE_NAME} -n 50 --no-pager"
     fi
+    local media_line="Recordings    : ${STATE_DIR}/recordings"
+    if [ "${PROFILE}" = "zero" ]; then
+        media_line="Stills        : ${STATE_DIR}/stills"
+    fi
+
     cat <<EOF
 
   Configuration : ${CONFIG_FILE}
   Secrets       : ${ENV_FILE}       (mode 0600, root-owned)
-  Recordings    : ${STATE_DIR}/recordings
+  ${media_line}
   Logs          : journalctl -u ${SERVICE_NAME} -f
   Self-check    : sudo -u ${SERVICE_USER} ${VENV_DIR}/bin/pisentry \\
                       --config ${CONFIG_FILE} check
@@ -308,12 +361,35 @@ report() {
   See docs/DEPLOY.md.
 
 EOF
+
+    if [ "${PROFILE}" = "zero" ]; then
+        # The stills profile ships with keep: human, which stores nothing at
+        # all until a detector exists. Better to say so now than to let someone
+        # discover an empty gallery in a week.
+        cat <<EOF
+  ${BOLD}One step left.${RESET} This profile keeps only frames a person was
+  detected in, so it needs a model and the TFLite runtime:
+
+      sudo ${VENV_DIR}/bin/pip install tflite-runtime
+      sudo mkdir -p ${STATE_DIR}/models
+
+  Then put a person-detection model at
+  ${STATE_DIR}/models/person_detect.tflite and re-run the self-check.
+  ${BOLD}docs/ZERO.md${RESET} has the download, the alternatives if
+  tflite-runtime has no wheel for your board, and the timings to expect.
+
+  Until then, set ${BOLD}stills.keep: motion${RESET} to store motion frames
+  without a detector.
+
+EOF
+    fi
 }
 
 # ---------------------------------------------------------------------------
 main() {
     require_root
     require_raspberry_pi
+    detect_profile
     install_packages
     create_service_user
     create_directories

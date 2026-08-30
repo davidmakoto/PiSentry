@@ -24,7 +24,19 @@ dependencies = [
 pi = ["picamera2>=0.3.18"]
 alerts = ["twilio>=9.0"]
 detect = ["tflite-runtime>=2.14"]
-dev = ["pytest>=8.0", "pytest-asyncio>=0.23", "httpx>=0.27", "ruff>=0.4"]
+# Only `mode: stills` needs a JPEG encoder, and on a Pi it already has one:
+# picamera2 pulls in simplejpeg and Pillow. This extra is for a machine
+# running the stills variant without picamera2 -- development, CI, or a USB
+# camera host. Any one of simplejpeg/Pillow/OpenCV satisfies it.
+stills = ["simplejpeg>=1.6"]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+    "httpx>=0.27",
+    "ruff>=0.4",
+    # The stills tests encode real JPEGs rather than asserting on a mock.
+    "pillow>=10.0",
+]
 
 [project.scripts]
 pisentry = "pisentry.cli:main"

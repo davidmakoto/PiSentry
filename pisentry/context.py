@@ -25,6 +25,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from pisentry.events.pipeline import EventPipeline
     from pisentry.recording.retention import RetentionManager
     from pisentry.recording.segmenter import SegmentRecorder
+    from pisentry.stills.writer import StillWriter
     from pisentry.streaming.mjpeg import MJPEGBroadcaster
 
 log = logging.getLogger(__name__)
@@ -37,7 +38,10 @@ class AppContext:
     config: Config
     index: Index
     camera: CameraSource | None = None
+    #: Exactly one of these two is ever built: the mode decides whether this
+    #: camera stores video segments or JPEG stills.
     recorder: SegmentRecorder | None = None
+    stills: StillWriter | None = None
     retention: RetentionManager | None = None
     broadcaster: MJPEGBroadcaster | None = None
     events: EventPipeline | None = None
@@ -105,11 +109,13 @@ class AppContext:
         return {
             "running": self._running,
             "started_at": self.started_at,
+            "mode": self.config.mode,
             "camera_id": self.config.camera_id,
             "site_name": self.config.web.site_name,
             "degraded": list(self.degraded),
             "camera": camera_status,
             "recorder": self.recorder.status() if self.recorder else None,
+            "stills": self.stills.status() if self.stills else None,
             "retention": self.retention.status() if self.retention else None,
             "events": self.events.status() if self.events else None,
             "alerts": self.alerts.status() if self.alerts else None,
@@ -130,12 +136,19 @@ def build_context(config: Config) -> AppContext:
 
     Imports are local so that a machine missing an optional dependency (no
     ``picamera2``, no ``twilio``) can still import :mod:`pisentry.context`.
+
+    The two modes differ only in what consumes the sensor's full-resolution
+    image: a :class:`SegmentRecorder` fed encoded video, or a
+    :class:`StillWriter` that pulls a JPEG when a detector says one is worth
+    keeping. Everything else -- detection, events, alerts, retention, the web
+    layer -- is shared, and none of it knows which mode it is running in.
     """
     from pisentry.alerts.base import AlertDispatcher
     from pisentry.camera.base import create_camera
     from pisentry.events.pipeline import EventPipeline
     from pisentry.recording.retention import RetentionManager
     from pisentry.recording.segmenter import SegmentRecorder
+    from pisentry.stills.writer import StillWriter
     from pisentry.streaming.mjpeg import MJPEGBroadcaster
 
     config.ensure_directories()
@@ -143,21 +156,25 @@ def build_context(config: Config) -> AppContext:
 
     broadcaster = MJPEGBroadcaster(config.streaming)
     recorder = SegmentRecorder(config, index) if config.recording.enabled else None
+    stills = StillWriter(config, index) if config.stills.enabled else None
     retention = RetentionManager(config, index) if config.retention.enabled else None
     alerts = AlertDispatcher.from_config(config, index)
-    events = EventPipeline(config, index, alerts=alerts, recorder=recorder)
+    events = EventPipeline(config, index, alerts=alerts, recorder=recorder, stills=stills)
 
-    camera = create_camera(config.camera)
+    camera = create_camera(config.camera, config.stills)
     camera.attach_frame_sink(broadcaster)
     camera.attach_recording_sink(recorder)
     camera.attach_analysis_sink(events)
     events.attach_camera(camera)
+    if stills is not None:
+        stills.attach_camera(camera)
 
     return AppContext(
         config=config,
         index=index,
         camera=camera,
         recorder=recorder,
+        stills=stills,
         retention=retention,
         broadcaster=broadcaster,
         events=events,

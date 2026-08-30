@@ -56,19 +56,34 @@
         {% else %}-{% endif %}
       </dd>
 
+      {% if stills_mode %}
+      <dt>Stills</dt>
+      <dd id="s-recorder">
+        {% if status.stills %}
+          keeping <strong>{{ status.stills.keep }}</strong> ·
+          every {{ '%g'|format(status.stills.interval_seconds) }}s ·
+          {{ status.stills.saved }} saved
+        {% else %}disabled{% endif %}
+      </dd>
+      {% else %}
       <dt>Recording</dt>
       <dd id="s-recorder">
         {% if status.recorder %}
           segment #{{ status.recorder.get('current_segment_id', '-') }}
         {% else %}disabled{% endif %}
       </dd>
+      {% endif %}
 
       <dt>Viewers</dt>
       <dd id="s-viewers">{{ status.viewers }}</dd>
 
-      <dt>Footage</dt>
+      <dt>{{ 'Images' if stills_mode else 'Footage' }}</dt>
       <dd id="s-footage">
-        {{ status.index.segments }} segments · {{ status.index.bytes|bytes }}
+        {% if stills_mode %}
+          {{ status.index.stills }} stills · {{ status.index.still_bytes|bytes }}
+        {% else %}
+          {{ status.index.segments }} segments · {{ status.index.bytes|bytes }}
+        {% endif %}
       </dd>
 
       <dt>Events</dt>
@@ -102,7 +117,7 @@
     <ul class="event-strip">
       {% for event in recent %}
       <li class="event-chip">
-        <a href="{% if event.segment_id %}/recordings?segment={{ event.segment_id }}&amp;t={{ event.offset or 0 }}{% else %}/events{% endif %}">
+        <a href="{% if stills_mode %}/stills{% elif event.segment_id %}/recordings?segment={{ event.segment_id }}&amp;t={{ event.offset or 0 }}{% else %}/events{% endif %}">
           {% if event.thumbnail_url %}
           <img loading="lazy" src="{{ event.thumbnail_url }}" alt="{{ event.type }} event thumbnail">
           {% else %}

@@ -13,14 +13,24 @@ FastAPI runs their blocking SQLite reads in the threadpool.
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
 
 from pisentry.recording.index import Event, Index, Segment
-from pisentry.web.api import EventOut, EventTypeName, SegmentOut, _attach_offsets
+from pisentry.web.api import (
+    EventOut,
+    EventTypeName,
+    SegmentOut,
+    StillOut,
+    StillTypeName,
+    _attach_offsets,
+)
 from pisentry.web.deps import day_bounds, get_ctx, local_day, redact, status_payload, templates
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from pisentry.context import AppContext
 
 log = logging.getLogger(__name__)
 
@@ -32,11 +42,18 @@ DAY_SEGMENT_LIMIT = 512
 
 
 def _page_context(request: Request, **extra: Any) -> dict[str, Any]:
-    """Values every template needs: the site name and the active nav item."""
+    """Values every template needs: the site name, the mode and the nav item.
+
+    ``stills_mode`` drives which of "Recordings" and "Stills" the navigation
+    offers. A stills camera has no recordings and never will, so linking to a
+    page that can only ever say "no footage" would be a bug report waiting to
+    happen.
+    """
     ctx = get_ctx(request)
     base: dict[str, Any] = {
         "site_name": ctx.config.web.site_name,
         "camera_id": ctx.config.camera_id,
+        "stills_mode": bool(ctx.config.stills.enabled),
         "nav": "",
     }
     base.update(extra)
@@ -78,12 +95,20 @@ def _day_segments(index: Index, day: str) -> list[Segment]:
     )
 
 
+def _media_days(ctx: AppContext) -> list[tuple[str, int, int]]:
+    """Days this camera has media for, from whichever table holds it."""
+    if ctx.config.stills.enabled:
+        return ctx.index.still_days()
+    return ctx.index.segment_days()
+
+
 @router.get("/", response_class=HTMLResponse)
 def page_dashboard(request: Request) -> Any:
     """Live view, health at a glance, and the last handful of events."""
     ctx = get_ctx(request)
     status = status_payload(ctx)
     events = ctx.index.list_events(limit=8)
+    stills_mode = ctx.config.stills.enabled
     return templates.TemplateResponse(
         request,
         "dashboard.html",
@@ -92,7 +117,59 @@ def page_dashboard(request: Request) -> Any:
             nav="dashboard",
             title="Live",
             status=status,
-            recent=[e.model_dump() for e in _attach_offsets(ctx.index, events)],
+            recent=[
+                e.model_dump()
+                for e in _attach_offsets(ctx.index, events, stills=stills_mode)
+            ],
+        ),
+    )
+
+
+@router.get("/stills", response_class=HTMLResponse)
+def page_stills(
+    request: Request,
+    types: list[StillTypeName] | None = Query(
+        default=None, description="human, motion, heartbeat, interval and/or manual"
+    ),
+    day: str | None = Query(default=None, description="YYYY-MM-DD"),
+    limit: int = Query(default=120, ge=1, le=500),
+) -> Any:
+    """The saved images, newest first, filterable by day and type.
+
+    This is the stills-mode equivalent of the recordings page. Like it, the
+    filter form is a plain GET so the gallery works with JavaScript off.
+    """
+    ctx = get_ctx(request)
+    if not ctx.config.stills.enabled:
+        # The mirror image of the guard on /recordings: a video camera has no
+        # stills and never will, so say that rather than showing an empty page.
+        raise HTTPException(
+            status_code=404,
+            detail="this camera records video, not stills. Its footage is at /recordings.",
+        )
+    since = until = None
+    if day:
+        try:
+            since, until = day_bounds(day)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"invalid day {day!r}") from exc
+
+    stills = ctx.index.list_stills(
+        since=since, until=until, types=list(types) if types else None, limit=limit
+    )
+    return templates.TemplateResponse(
+        request,
+        "stills.html",
+        _page_context(
+            request,
+            nav="stills",
+            title="Stills",
+            stills=[StillOut.build(still).model_dump() for still in stills],
+            selected_types=list(types) if types else [],
+            day=day or "",
+            limit=limit,
+            days=[name for name, _count, _total in ctx.index.still_days()],
+            status=status_payload(ctx),
         ),
     )
 
@@ -110,6 +187,13 @@ def page_recordings(
     segment and the day it belongs to should follow, not the other way round.
     """
     ctx = get_ctx(request)
+    if ctx.config.stills.enabled:
+        # Not "no recordings yet" -- there will never be any. Say so and point
+        # at the page that does hold this camera's pictures.
+        raise HTTPException(
+            status_code=404,
+            detail="this camera stores stills, not video. Its pictures are at /stills.",
+        )
     index = ctx.index
     days = [
         {"day": name, "segments": count, "bytes": total}
@@ -186,7 +270,9 @@ def page_events(
     events = ctx.index.list_events(
         since=since, until=until, types=list(types) if types else None, limit=limit
     )
-    rows: list[EventOut] = _attach_offsets(ctx.index, events)
+    rows: list[EventOut] = _attach_offsets(
+        ctx.index, events, stills=ctx.config.stills.enabled
+    )
     return templates.TemplateResponse(
         request,
         "events.html",
@@ -198,7 +284,7 @@ def page_events(
             selected_types=list(types) if types else [],
             day=day or "",
             limit=limit,
-            days=[name for name, _count, _total in ctx.index.segment_days()],
+            days=[name for name, _count, _total in _media_days(ctx)],
         ),
     )
 

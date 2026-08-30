@@ -55,8 +55,8 @@ StandardError=journal
 SyslogIdentifier=pisentry
 
 # Creates and chowns /var/lib/pisentry (0750) and makes it writable under
-# ProtectSystem=strict. Recordings, thumbnails, the SQLite index and any TFLite
-# model live here.
+# ProtectSystem=strict. Recordings (or, in stills mode, saved images),
+# thumbnails, the SQLite index and any TFLite model live here.
 StateDirectory=pisentry
 StateDirectoryMode=0750
 UMask=0027
@@ -89,9 +89,9 @@ AmbientCapabilities=
 # available" with no other symptom.
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 
-# If you move recording.directory (or thumbnail_directory, or database_path) off
-# /var/lib/pisentry -- e.g. onto a USB SSD -- add it here or every write fails
-# with EROFS under ProtectSystem=strict.
+# If you move recording.directory (or stills.directory, thumbnail_directory, or
+# database_path) off /var/lib/pisentry -- e.g. onto a USB SSD -- add it here or
+# every write fails with EROFS under ProtectSystem=strict.
 ReadWritePaths=/var/lib/pisentry
 
 # ---------------------------------------------------------------------------

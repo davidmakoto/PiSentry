@@ -11,6 +11,12 @@ A backend produces three things from one sensor:
 
 Backends push rather than being polled so a single capture loop can feed all
 three consumers without duplicating work on the Pi's limited CPU.
+
+The image-only backends in :mod:`pisentry.camera.still_source` implement the
+same interface minus the first item: they have no encoder, so nothing is ever
+pushed to a :class:`RecordingSink`, and they add
+:meth:`CameraSource.capture_still_jpeg` for the full-resolution image a stills
+camera saves.
 """
 
 from __future__ import annotations
@@ -22,7 +28,7 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 if TYPE_CHECKING:  # pragma: no cover - typing only
     import numpy as np
 
-    from pisentry.config import CameraConfig
+    from pisentry.config import CameraConfig, StillsConfig
 
 
 class CameraError(RuntimeError):
@@ -141,6 +147,18 @@ class CameraSource(abc.ABC):
     def capture_snapshot_jpeg(self) -> bytes:
         """Return a single JPEG of the current view (used for thumbnails)."""
 
+    def capture_still_jpeg(self) -> bytes:
+        """Return the best full-size JPEG this backend can produce.
+
+        Distinct from :meth:`capture_snapshot_jpeg`, which is a thumbnail and
+        may legitimately be the small preview stream. A stills backend
+        overrides this with the full-resolution image it retained; for a video
+        backend, whose full-resolution stream is committed to the H.264 encoder,
+        the preview frame is genuinely the best available and this default says
+        so rather than pretending otherwise.
+        """
+        return self.capture_snapshot_jpeg()
+
     def __enter__(self) -> CameraSource:
         self.start()
         return self
@@ -149,11 +167,15 @@ class CameraSource(abc.ABC):
         self.stop()
 
 
-def create_camera(config: CameraConfig) -> CameraSource:
+def create_camera(config: CameraConfig, stills: StillsConfig | None = None) -> CameraSource:
     """Instantiate the backend named by ``config.backend``.
 
     Importing a backend is deferred so a development machine without
     ``picamera2`` installed can still run the synthetic backend.
+
+    ``stills`` is only read by the image-only backends, which need the capture
+    interval and JPEG quality from it; video backends are constructed from
+    ``CameraConfig`` alone, as they always have been.
     """
     if config.backend == "picamera2":
         from pisentry.camera.picamera2_source import PiCamera2Source
@@ -163,4 +185,12 @@ def create_camera(config: CameraConfig) -> CameraSource:
         from pisentry.camera.synthetic_source import SyntheticSource
 
         return SyntheticSource(config)
+    if config.backend == "picamera2-still":
+        from pisentry.camera.still_source import PiStillSource
+
+        return PiStillSource(config, stills)
+    if config.backend == "synthetic-still":
+        from pisentry.camera.still_source import SyntheticStillSource
+
+        return SyntheticStillSource(config, stills)
     raise CameraError(f"unknown camera backend: {config.backend!r}")

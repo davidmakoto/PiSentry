@@ -23,6 +23,14 @@ configured) may *promote* it from ``motion`` to ``human``, which is the moment
 worth alerting on. ``motion end`` stamps ``ended_at``. A watchdog closes an event
 whose frames stopped arriving, so a camera failure mid-event cannot leave a row
 open forever.
+
+Stills mode
+-----------
+With ``mode: stills`` there is no recording to mark, so the event *is* the
+product and the pictures hang off it: a :class:`~pisentry.stills.writer.
+StillWriter` is handed every frame worth keeping and applies its own policy to
+decide which become files. The bookkeeping above is unchanged -- same rows,
+same promotion, same alerts -- which is why one pipeline serves both modes.
 """
 
 from __future__ import annotations
@@ -44,6 +52,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from pisentry.camera.base import CameraSource
     from pisentry.config import Config
     from pisentry.recording.index import Index
+    from pisentry.stills.writer import StillWriter
 
 log = logging.getLogger(__name__)
 
@@ -75,6 +84,7 @@ class EventPipeline:
         *,
         alerts: AlertDispatcher | None = None,
         recorder: Any | None = None,
+        stills: StillWriter | None = None,
         motion: MotionDetector | None = None,
         detector: HumanDetector | None = None,
     ) -> None:
@@ -82,6 +92,7 @@ class EventPipeline:
         self.index = index
         self.alerts = alerts
         self.recorder = recorder
+        self.stills = stills
 
         motion_config = config.events.motion
         human_config = config.events.human_detection
@@ -94,6 +105,11 @@ class EventPipeline:
 
         self._camera: CameraSource | None = None
         self._thumbnail_dir = Path(config.recording.thumbnail_directory)
+        #: In stills mode the pictures replace the recording, so the thumbnail
+        #: an event carries is redundant with the still the writer just saved.
+        #: Skipping it saves an encode per event on the board that has least to
+        #: spare -- the UI falls back to the event's first still.
+        self._write_thumbnails = not bool(config.stills.enabled)
 
         # -- capture-thread state (touched only by submit_frame) -----------
         self._enabled = bool(motion_config.enabled)
@@ -126,6 +142,7 @@ class EventPipeline:
         self._frames_invalid = 0
         self._events_opened = 0
         self._events_promoted = 0
+        self._stills_saved = 0
         self._errors = 0
 
     # -- wiring -----------------------------------------------------------
@@ -242,8 +259,35 @@ class EventPipeline:
             self._last_activity = time.monotonic()
             self._handle_person(frame, result, detection)
 
+        # One still decision per analysed frame, taken here rather than at the
+        # moments an event opens or is promoted: every frame someone is still
+        # in deserves the offer, and a sequence of four pictures is worth far
+        # more than one lucky frame. How many actually become files is the
+        # writer's burst cap and rate limit, not this loop's business.
+        #
+        # Every frame is offered, including the ones where nothing happened --
+        # as ``interval``, which only ``keep: all`` admits. Without that a
+        # timelapse of a static scene would save nothing at all, since a scene
+        # nobody walks through never opens an event to hang a picture on.
+        if detection is not None:
+            self._capture_still(
+                "human", frame, score=detection.score, label=detection.label, box=detection.box
+            )
+        elif self._event_id is not None:
+            self._capture_still(self._event_type, frame)
+        else:
+            self._capture_still("interval", frame)
+
         if result.ended:
             self._close_event(float(frame.timestamp), reason="cooldown")
+
+        if self.stills is not None:
+            # Last, so a heartbeat can never consume the rate-limit slot that a
+            # real detection on the same frame needed.
+            try:
+                self.stills.maybe_heartbeat(float(frame.timestamp))
+            except Exception:  # noqa: BLE001 - a still is never worth the loop
+                log.exception("heartbeat still failed")
 
     def _check_watchdog(self) -> None:
         """Close an event whose frames stopped arriving.
@@ -338,7 +382,7 @@ class EventPipeline:
         without a picture is still a useful event.
         """
         camera = self._camera
-        if camera is None:
+        if camera is None or not self._write_thumbnails:
             return
         try:
             jpeg = camera.capture_snapshot_jpeg()
@@ -360,6 +404,41 @@ class EventPipeline:
             self.index.update_event(event_id, thumbnail=path)
         except Exception:  # noqa: BLE001
             log.exception("could not record thumbnail for event %s", event_id)
+
+    # -- stills -----------------------------------------------------------
+    def _capture_still(
+        self,
+        kind: str,
+        frame: AnalysisFrame,
+        *,
+        score: float | None = None,
+        label: str | None = None,
+        box: tuple[int, int, int, int] | None = None,
+    ) -> None:
+        """Offer this moment to the still writer. A no-op outside stills mode.
+
+        The writer decides whether it becomes a file -- the ``keep`` policy, the
+        burst cap and the rate limit all live there, because they are one
+        decision and splitting it across two modules is how the two halves
+        drift apart.
+        """
+        writer = self.stills
+        if writer is None:
+            return
+        try:
+            path = writer.capture(
+                kind,
+                event_id=self._event_id,
+                score=score,
+                label=label,
+                box=_normalise_box(box, frame),
+                timestamp=float(frame.timestamp),
+            )
+        except Exception:  # noqa: BLE001 - saving a picture never stops analysis
+            log.exception("could not save a still for a %s event", kind)
+            return
+        if path is not None:
+            self._stills_saved += 1
 
     # -- human detection --------------------------------------------------
     def _maybe_detect(self, frame: AnalysisFrame) -> Detection | None:
@@ -445,9 +524,35 @@ class EventPipeline:
             "open_event_type": self._event_type if self._event_id is not None else None,
             "events_opened": self._events_opened,
             "events_promoted": self._events_promoted,
+            "stills_saved": self._stills_saved,
             "last_event_at": self._last_event_at,
             "human_detection": self._detector.status(),
         }
+
+
+def _normalise_box(
+    box: tuple[int, int, int, int] | None, frame: AnalysisFrame
+) -> tuple[float, float, float, float] | None:
+    """Analysis-frame pixels -> fractions of the frame.
+
+    A detection box is measured on the small analysis image, but it is drawn
+    over a full-resolution still in a browser window of unknown size. Fractions
+    survive both rescalings; pixels would need the UI to know which image the
+    number came from.
+    """
+    if box is None:
+        return None
+    width = float(frame.width or 0) or float(np.asarray(frame.data).shape[1])
+    height = float(frame.height or 0) or float(np.asarray(frame.data).shape[0])
+    if width <= 0 or height <= 0:  # pragma: no cover - defensive
+        return None
+    x, y, w, h = (float(v) for v in box)
+    return (
+        max(0.0, min(1.0, x / width)),
+        max(0.0, min(1.0, y / height)),
+        max(0.0, min(1.0, w / width)),
+        max(0.0, min(1.0, h / height)),
+    )
 
 
 def _copy_frame(frame: AnalysisFrame) -> AnalysisFrame:

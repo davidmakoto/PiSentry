@@ -39,9 +39,15 @@
   {% if events %}
   <ul class="event-grid">
     {% for event in events %}
+    {# In stills mode an event links to its own pictures; in video mode it
+       links to the moment in the clip it was marked against. #}
+    {% if stills_mode %}
+    {% set target = '/api/stills/%d/image'|format(event.still_ids[0]) if event.still_ids else '' %}
+    {% else %}
+    {% set target = '/recordings?segment=%d&t=%s'|format(event.segment_id, event.offset or 0) if event.segment_id else '' %}
+    {% endif %}
     <li class="event-card">
-      <a href="{% if event.segment_id %}/recordings?segment={{ event.segment_id }}&amp;t={{ event.offset or 0 }}{% else %}#{% endif %}"
-         class="{{ 'disabled' if not event.segment_id }}">
+      <a href="{{ target or '#' }}" class="{{ 'disabled' if not target }}">
         {% if event.thumbnail_url %}
         <img loading="lazy" src="{{ event.thumbnail_url }}" alt="{{ event.type }} event">
         {% else %}
@@ -55,7 +61,9 @@
             {% if event.duration %} · {{ event.duration|duration }}{% endif %}
           </span>
           <span class="muted">
-            {% if event.segment_id %}clip #{{ event.segment_id }} at +{{ (event.offset or 0)|duration }}
+            {% if stills_mode %}
+              {{ event.still_ids|length }} still{{ '' if event.still_ids|length == 1 else 's' }}
+            {% elif event.segment_id %}clip #{{ event.segment_id }} at +{{ (event.offset or 0)|duration }}
             {% else %}no clip{% endif %}
           </span>
         </span>

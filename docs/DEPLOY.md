@@ -3,6 +3,10 @@
 From a bare Pi to a camera recording on your LAN. Roughly 20 minutes, most of it
 waiting for `apt`.
 
+> **On a Pi Zero, read [ZERO.md](ZERO.md) instead.** That board runs the stills
+> variant — images only, no video encoder — and the installer switches to it
+> automatically. Hardware setup and the security rules below apply to both.
+
 > ### ⚠️ Read this before you expose anything
 >
 > **PiSentry has no authentication.** Anyone who can reach the port can watch the
@@ -16,7 +20,7 @@ waiting for `apt`.
 
 | | |
 |---|---|
-| **Board** | Raspberry Pi 4 (2 GB+) or Pi 5. A Pi Zero 2 W works for streaming but not for continuous 1080p recording. |
+| **Board** | Raspberry Pi 4 (2 GB+) or Pi 5. A Pi Zero cannot record continuously — run the stills variant there instead: [ZERO.md](ZERO.md). |
 | **Camera** | Any official CSI module: Camera Module 3 (imx708), Module 2 (imx219), HQ (imx477), or their NoIR variants. USB webcams are not supported by the picamera2 backend. |
 | **Cable** | Pi 4: the 15-pin ribbon in the camera box. **Pi 5: you need a 15-pin-to-22-pin adapter cable** — the connectors are narrower and the box cable will not fit. |
 | **Storage** | A good A2 microSD works, but continuous recording writes constantly. A USB SSD roughly doubles the card's life expectancy and is strongly recommended for 24/7 use. |

@@ -120,32 +120,54 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 
 def cmd_check(args: argparse.Namespace) -> int:
-    """Validate the config, probe the camera, and report writable storage."""
+    """Validate the config, probe the camera, and report writable storage.
+
+    Each mode is checked against what it actually needs: a stills camera has no
+    use for ffmpeg and would be failed by a check that demanded it, while it
+    does need a JPEG encoder that video mode never touches.
+    """
     import shutil
 
     config = load_config(args.config)
     configure_logging(config.log_level)
+    stills_mode = config.stills.enabled
 
     ok = True
     print(f"config       : OK ({args.config or 'defaults'})")
+    print(f"mode         : {config.mode}")
     print(
         f"camera       : backend={config.camera.backend} main={config.camera.main_size} "
         f"lores={config.camera.lores_size} fps={config.camera.fps}"
     )
 
-    if shutil.which("ffmpeg") is None:
+    if stills_mode:
+        # No video is ever encoded, so ffmpeg is not a dependency at all -- and
+        # saying so matters on a Pi Zero, where it is a big install to skip.
+        print(f"stills       : every {config.stills.interval_seconds:g}s, keeping "
+              f"{config.stills.keep}, quality {config.stills.jpeg_quality}")
+        print("ffmpeg       : not needed in stills mode")
+        from pisentry.camera.jpeg import INSTALL_HINT, encoder_name
+
+        encoder = encoder_name()
+        if encoder is None:
+            print(f"jpeg         : MISSING  -> {INSTALL_HINT}")
+            ok = False
+        else:
+            print(f"jpeg         : OK ({encoder})")
+    elif shutil.which("ffmpeg") is None:
         print("ffmpeg       : MISSING  -> sudo apt install -y ffmpeg")
         ok = False
     else:
         print("ffmpeg       : OK")
 
+    media = config.media_directory
     try:
         config.ensure_directories()
-        probe = config.recording.directory / ".pisentry-write-test"
+        probe = media / ".pisentry-write-test"
         probe.write_bytes(b"ok")
         probe.unlink()
-        usage = shutil.disk_usage(config.recording.directory)
-        print(f"storage      : OK {config.recording.directory} "
+        usage = shutil.disk_usage(media)
+        print(f"storage      : OK {media} "
               f"({usage.free / 1024**3:.1f} GiB free of {usage.total / 1024**3:.1f} GiB)")
     except OSError as exc:
         print(f"storage      : FAILED {exc}")
@@ -154,7 +176,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     try:
         from pisentry.camera.base import create_camera
 
-        camera = create_camera(config.camera)
+        camera = create_camera(config.camera, config.stills)
         camera.start()
         status = camera.status()
         camera.stop()
@@ -168,6 +190,12 @@ def cmd_check(args: argparse.Namespace) -> int:
         model_ok = detection.model_path is not None and Path(detection.model_path).is_file()
         print(f"detection    : {'OK' if model_ok else 'MISSING MODEL'} {detection.model_path}")
         ok = ok and model_ok
+    elif stills_mode and config.stills.keep == "human":
+        # The one combination that silently stores nothing at all: the keep
+        # policy admits only frames a detector vouched for, and there is no
+        # detector. Worth failing over rather than mentioning.
+        print("detection    : DISABLED, but stills.keep is 'human' -- nothing will be saved")
+        ok = False
     else:
         print("detection    : disabled")
 

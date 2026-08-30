@@ -119,7 +119,9 @@ def status_payload(ctx: AppContext) -> dict[str, Any]:
     their own status dicts.
     """
     payload = dict(ctx.snapshot())
-    payload["disk"] = disk_usage(ctx.config.recording.directory)
+    # The directory that actually fills up differs by mode; ``media_directory``
+    # is the one the retention budget is measured against either way.
+    payload["disk"] = disk_usage(ctx.config.media_directory)
     return redact(payload)
 
 

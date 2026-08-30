@@ -1,0 +1,92 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="card">
+  <header class="card-head">
+    <h2>Stills</h2>
+    <span class="pill">{{ stills|length }} shown</span>
+  </header>
+
+  <p class="hint">
+    Keeping <strong>{{ status.stills.keep if status.stills else 'nothing' }}</strong>,
+    one grab every
+    {{ '%g'|format(status.stills.interval_seconds) if status.stills else '?' }}s
+    {%- if status.index %} · {{ status.index.stills }} stored,
+    {{ status.index.still_bytes|bytes }}{% endif %}.
+  </p>
+
+  <!-- Plain GET form: filtering works with JavaScript disabled. -->
+  <form class="filters" method="get" action="/stills" id="still-filters">
+    <fieldset>
+      <legend class="visually-hidden">Type</legend>
+      {% for name in ['human', 'motion', 'heartbeat', 'interval'] %}
+      <label class="check">
+        <input type="checkbox" name="types" value="{{ name }}"
+               {{ 'checked' if name in selected_types }}> {{ name }}
+      </label>
+      {% endfor %}
+    </fieldset>
+    <label class="field">
+      Day
+      <select name="day">
+        <option value="">any</option>
+        {% for name in days %}
+        <option value="{{ name }}" {{ 'selected' if name == day }}>{{ name }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label class="field">
+      Limit
+      <input type="number" name="limit" min="1" max="500" value="{{ limit }}">
+    </label>
+    <button class="button" type="submit">Filter</button>
+    <a class="link" href="/stills">reset</a>
+  </form>
+
+  {% if stills %}
+  <ul class="still-grid">
+    {% for still in stills %}
+    <li class="still-card">
+      <a href="{{ still.image_url }}" class="still-frame">
+        <img loading="lazy" src="{{ still.image_url }}"
+             alt="{{ still.type }} still at {{ still.captured_at|datetime }}">
+        {# The box arrives as fractions of the frame, so it lands correctly
+           over the image at whatever size the browser chose to render it. #}
+        {% if still.box %}
+        <span class="still-box" aria-hidden="true"
+              style="left: {{ (still.box[0] * 100)|round(2) }}%;
+                     top: {{ (still.box[1] * 100)|round(2) }}%;
+                     width: {{ (still.box[2] * 100)|round(2) }}%;
+                     height: {{ (still.box[3] * 100)|round(2) }}%;"></span>
+        {% endif %}
+      </a>
+      <span class="event-meta">
+        <span>
+          <span class="badge {{ still.type }}">{{ still.type }}</span>
+          {% if still.score is not none %}
+          <span class="muted">{{ '%.2f'|format(still.score) }}</span>
+          {% endif %}
+        </span>
+        <time datetime="{{ still.captured_at }}">{{ still.captured_at|datetime }}</time>
+        <span class="muted">
+          {{ still.size_bytes|bytes }}
+          {%- if still.event_id %} · event #{{ still.event_id }}{% endif %}
+        </span>
+      </span>
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="muted">
+    No stills match this filter.
+    {% if status.stills and status.stills.keep == 'human' %}
+    This camera only keeps frames a person was detected in — check
+    <a class="link" href="/settings">settings</a> if you expected more.
+    {% endif %}
+  </p>
+  {% endif %}
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script src="/static/stills.js" defer></script>
+{% endblock %}

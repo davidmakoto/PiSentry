@@ -76,12 +76,23 @@
     if (status.camera && status.camera.main_size) {
       P.setText("s-size", status.camera.main_size[0] + "×" + status.camera.main_size[1]);
     }
-    if (status.recorder) {
+    /* Two modes share these three rows, and the server rendered whichever one
+     * this camera is. Poll updates have to keep saying the same kind of thing:
+     * writing "0 segments" over the stills line would make a working camera
+     * look broken three seconds after the page loaded. */
+    if (status.stills) {
+      P.setText("s-recorder",
+        "keeping " + status.stills.keep +
+        " · every " + status.stills.interval_seconds + "s" +
+        " · " + status.stills.saved + " saved");
+    } else if (status.recorder) {
       const id = status.recorder.current_segment_id;
       P.setText("s-recorder", id ? "segment #" + id : "idle");
     }
     if (status.index) {
-      P.setText("s-footage", status.index.segments + " segments · " + P.formatBytes(status.index.bytes));
+      P.setText("s-footage", status.stills
+        ? status.index.stills + " stills · " + P.formatBytes(status.index.still_bytes)
+        : status.index.segments + " segments · " + P.formatBytes(status.index.bytes));
       P.setText("s-events", status.index.events + " recorded");
     }
     if (status.disk) {
@@ -105,10 +116,17 @@
     }
 
     /* The camera reporting no recent frame is the one stall the img element
-     * cannot tell us about. */
+     * cannot tell us about. The threshold has to come from the camera's own
+     * cadence: a stills camera legitimately goes a whole interval between
+     * frames, and a fixed 10s would leave a permanent "not producing frames"
+     * overlay over a perfectly healthy 30-second-interval preview. */
     if (status.camera && status.camera.last_frame_at) {
       const age = Date.now() / 1000 - status.camera.last_frame_at;
-      if (age > 10) showOverlay("Camera has not produced a frame for " + Math.round(age) + "s");
+      const interval = status.stills ? Number(status.stills.interval_seconds) || 0 : 0;
+      const stallAfter = Math.max(10, interval * 3);
+      if (age > stallAfter) {
+        showOverlay("Camera has not produced a frame for " + Math.round(age) + "s");
+      }
     }
     if (status.camera && status.camera.last_error) {
       showOverlay("Camera error: " + status.camera.last_error);
